@@ -203,7 +203,7 @@ button.active,
 
 .shell {
   display: grid;
-  grid-template-columns: 148px 1fr;
+  grid-template-columns: 220px 1fr;
   min-height: 0;
 }
 
@@ -225,6 +225,38 @@ button.active,
   border-left-width: 2px;
   background: transparent;
   padding: 5px 8px;
+}
+
+.cluster-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-bottom: 6px;
+}
+
+.cluster-name {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 5px 8px;
+  color: var(--fg-bright);
+}
+
+.cluster-name span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cluster-name.dead {
+  color: var(--red);
+}
+
+.nav-item.child {
+  padding-left: 16px;
 }
 
 .nav-item kbd,
@@ -381,6 +413,14 @@ tr.selected td {
   color: var(--red);
 }
 
+.banner.fallback {
+  color: var(--yellow);
+}
+
+tr.clickable {
+  cursor: pointer;
+}
+
 .overlay {
   position: fixed;
   inset: 0;
@@ -440,6 +480,9 @@ tr.selected td {
     overflow: auto;
     border-right: 0;
     border-bottom: var(--hair);
+  }
+  .cluster-group {
+    min-width: 180px;
   }
   .stats,
   .split {
