@@ -67,6 +67,9 @@ pub struct Overview {
     pub workloads: WorkloadCounts,
     pub warning_events: Vec<EventEntry>,
     pub metrics: MetricsStatus,
+    /// One-line warning about a partial read, for example nodes being forbidden.
+    /// The snapshot is still usable; the UI shows this next to the cluster.
+    pub warning: Option<String>,
     /// RFC3339 time this snapshot was assembled.
     pub sampled_at: String,
 }
@@ -448,6 +451,7 @@ mod tests {
                 source: MetricsSource::None,
                 reason: None,
             },
+            warning: None,
             sampled_at: "2026-01-01T00:00:00Z".into(),
         };
         let v: serde_json::Value = serde_json::to_value(&ov).unwrap();

@@ -413,8 +413,23 @@ tr.selected td {
   color: var(--red);
 }
 
-.banner.fallback {
+.banner.fallback,
+.banner.warn {
   color: var(--yellow);
+}
+
+.banner.warn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.banner.warn span {
+  flex: 1;
+}
+
+.banner-close {
+  flex: 0 0 auto;
 }
 
 tr.clickable {

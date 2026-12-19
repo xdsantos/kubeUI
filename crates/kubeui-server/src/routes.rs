@@ -41,6 +41,8 @@ pub struct AppState {
     pub token: Token,
     pub port: u16,
     pub ui_dir: Option<PathBuf>,
+    /// Cancelled on Ctrl+C so live streams end and shutdown can finish.
+    pub shutdown: CancellationToken,
 }
 
 /// Build the router. `ui_dir` is served at `/` when it exists.
@@ -519,6 +521,12 @@ async fn pod_logs(
     }
 
     let cancel = CancellationToken::new();
+    let shutdown = state.shutdown.clone();
+    let cancel_on_shutdown = cancel.clone();
+    tokio::spawn(async move {
+        shutdown.cancelled().await;
+        cancel_on_shutdown.cancel();
+    });
     let rx = logs::stream(
         cluster_state.cluster(),
         &namespace,
@@ -613,15 +621,27 @@ async fn metrics_handler(State(state): State<AppState>, Query(q): Query<ScopeQue
     }
 
     let cluster = cluster_state.cluster();
-    let nodes = match cluster.nodes().await {
-        Ok(nodes) => nodes,
-        Err(e) => return ApiFailure::from(e).into_response(),
+    // A forbidden node list must not blank the metrics page: pod metrics may still
+    // be allowed. Missing node names only means node-level rows are absent.
+    let (nodes, node_warning) = match cluster.nodes().await {
+        Ok(nodes) => (nodes, None),
+        Err(e) => {
+            let warning = kubeui_core::state::node_read_warning(&e);
+            (Vec::new(), Some(warning))
+        }
     };
     let node_names: Vec<String> = nodes
         .iter()
         .filter_map(|n| n.metadata.name.clone())
         .collect();
     let mut report = metrics::collect(cluster, &node_names, true).await;
+    if let Some(warning) = node_warning {
+        // Keep any existing metrics reason, but say why node rows are missing.
+        report.reason = Some(match report.reason.take() {
+            Some(existing) => format!("{existing}; {warning}"),
+            None => warning,
+        });
+    }
 
     let mut capacity = std::collections::BTreeMap::new();
     for node in &nodes {
@@ -651,6 +671,7 @@ async fn stream(State(state): State<AppState>, Query(q): Query<ScopeQuery>) -> R
         Err(e) => return e.into_response(),
     };
     let rx = cluster_state.subscribe();
+    let shutdown = state.shutdown.clone();
 
     // Send the current snapshot immediately so the UI has data before the next tick.
     let initial = cluster_state.snapshot().await;
@@ -671,21 +692,26 @@ async fn stream(State(state): State<AppState>, Query(q): Query<ScopeQuery>) -> R
 
         let mut live = std::pin::pin!(live);
         use futures::StreamExt;
-        while let Some(item) = live.next().await {
-            match item {
-                Ok(update) => {
-                    let payload = serde_json::json!({
-                        "event": update.event,
-                        "context": context,
-                        "seq": update.seq,
-                        "sampled_at": update.sampled_at,
-                        "overview": update.overview,
-                    });
-                    yield Ok(Event::default().event("change").data(payload.to_string()));
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                item = live.next() => match item {
+                    Some(Ok(update)) => {
+                        let payload = serde_json::json!({
+                            "event": update.event,
+                            "context": context,
+                            "seq": update.seq,
+                            "sampled_at": update.sampled_at,
+                            "overview": update.overview,
+                        });
+                        yield Ok(Event::default().event("change").data(payload.to_string()));
+                    }
+                    // A lagged receiver just missed frames; the next one carries the
+                    // full overview, so skipping is safe.
+                    Some(Err(_)) => continue,
+                    None => break,
                 }
-                // A lagged receiver just missed frames; the next one carries the
-                // full overview, so skipping is safe.
-                Err(_) => continue,
             }
         }
     };

@@ -51,6 +51,52 @@ function clusterOf(route: Route, fallback: string): string {
   return route.cluster || fallback;
 }
 
+function isNodesPermissionError(message: string): boolean {
+  const text = message.toLowerCase();
+  if (!text) return false;
+  const nodes = text.includes("node");
+  const denied = text.includes("forbidden") || text.includes("cannot list") || text.includes("permission");
+  return nodes && denied;
+}
+
+function clusterReadable(row: ClusterRow | undefined): boolean {
+  if (!row) return true;
+  if (row.reachable) return true;
+  return isNodesPermissionError(row.error);
+}
+
+function warningId(cluster: string, message: string): string {
+  return `${cluster}::${message}`;
+}
+
+function readDismissedWarnings(): string[] {
+  try {
+    const raw = sessionStorage.getItem("kubeui.dismissedWarnings");
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(parsed) ? parsed.filter((item) => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function emptyOverview(context: string): Overview {
+  return {
+    context,
+    nodes: [],
+    namespaceCount: 0,
+    podsTotal: 0,
+    podsRunning: 0,
+    podsPending: 0,
+    podsFailed: 0,
+    deployments: 0,
+    statefulsets: 0,
+    daemonsets: 0,
+    jobs: 0,
+    cronjobs: 0,
+    warnings: [],
+  };
+}
+
 export default function App() {
   const [route, setRoute] = createSignal<Route>(parseRoute(location.hash));
   const storedNs = sessionStorage.getItem("kubeui.ns");
@@ -62,6 +108,8 @@ export default function App() {
   const [clusters, setClusters] = createSignal<ClustersReport | null>(null);
   const [expanded, setExpanded] = createSignal<Record<string, boolean>>({});
   const [error, setError] = createSignal("");
+  const [nodesWarning, setNodesWarning] = createSignal("");
+  const [dismissedWarnings, setDismissedWarnings] = createSignal<string[]>(readDismissedWarnings());
   const [filter, setFilter] = createSignal("");
   const [cursor, setCursor] = createSignal(0);
   const [help, setHelp] = createSignal(false);
@@ -117,6 +165,25 @@ export default function App() {
     go({ cluster, screen });
   };
 
+  const showNodesWarning = (cluster: string, message: string) => {
+    if (!message || dismissedWarnings().includes(warningId(cluster, message))) {
+      setNodesWarning("");
+      return;
+    }
+    setNodesWarning(message);
+  };
+
+  const dismissNodesWarning = () => {
+    const message = nodesWarning();
+    const cluster = context();
+    if (message && cluster) {
+      const next = [...new Set([...dismissedWarnings(), warningId(cluster, message)])];
+      setDismissedWarnings(next);
+      sessionStorage.setItem("kubeui.dismissedWarnings", JSON.stringify(next));
+    }
+    setNodesWarning("");
+  };
+
   async function refresh() {
     setError("");
     try {
@@ -135,16 +202,22 @@ export default function App() {
         setContext(selected);
       }
       const row = report.clusters.find((item) => item.name === selected);
-      if (row && !row.reachable) {
+      if (row && !clusterReadable(row)) {
         setOverview(null);
         setWorkloads([]);
         setPods([]);
         setEvents([]);
         setDetail(null);
         setMetrics(null);
+        setNodesWarning("");
         setError(row.error || `${selected} is unreachable`);
         setMode(apiMode());
         return;
+      }
+      if (row?.error && (isNodesPermissionError(row.error) || row.reachable)) {
+        showNodesWarning(selected, row.error);
+      } else {
+        setNodesWarning("");
       }
       if (!nsLocked() && session.namespace) {
         setNamespace(session.namespace);
@@ -159,7 +232,20 @@ export default function App() {
         sessionStorage.removeItem("kubeui.ns");
       }
       if (current.screen === "overview") {
-        setOverview(await fetchOverview());
+        try {
+          setOverview(await fetchOverview());
+        } catch (err) {
+          const message = err instanceof Error ? err.message : "overview failed";
+          if (!isNodesPermissionError(message)) throw err;
+          const currentOverview = overview();
+          setOverview({
+            ...(currentOverview ?? emptyOverview(selected)),
+            context: selected,
+            nodes: [],
+            namespaceCount: namespaces().length || currentOverview?.namespaceCount || 0,
+          });
+          showNodesWarning(selected, message);
+        }
         setEvents(await fetchEvents(namespace()));
       } else if (current.screen === "workloads") {
         setWorkloads(await fetchWorkloads(namespace()));
@@ -352,6 +438,14 @@ export default function App() {
           <Show when={error()}>
             <div class="banner down">{error()}</div>
           </Show>
+          <Show when={nodesWarning()}>
+            <div class="banner warn">
+              <span>{nodesWarning()}</span>
+              <button type="button" class="banner-close" onClick={() => dismissNodesWarning()} aria-label="close warning">
+                close
+              </button>
+            </div>
+          </Show>
           <Show when={clusters()?.source === "fallback"}>
             <div class="banner fallback">Live /api/clusters is not ready. The sidebar uses the live context list.</div>
           </Show>
@@ -457,7 +551,7 @@ function ClusterGroup(props: {
     <div class="cluster-group">
       <button
         type="button"
-        class={`cluster-name ${props.cluster.reachable ? "" : "dead"}`}
+        class={`cluster-name ${clusterReadable(props.cluster) ? "" : "dead"}`}
         title={props.cluster.error || props.cluster.name}
         onClick={() => props.onToggle()}
       >
