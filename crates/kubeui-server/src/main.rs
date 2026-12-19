@@ -1,7 +1,7 @@
 //! kubeui-server: one read-only process serving the API and the built UI.
 //!
-//! Startup order matters: read the kubeconfig first so a broken cluster config
-//! fails fast with a readable message, then bind, then poll.
+//! Startup order matters: read the merged kubeconfig first so a broken config
+//! fails fast with a readable message, then bind, then poll every context.
 
 mod routes;
 mod security;
@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::ConnectInfo;
-use kubeui_core::{Cluster, ClusterState};
+use kubeui_core::Registry;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use crate::routes::AppState;
@@ -21,12 +21,20 @@ use crate::security::Token;
 /// Default port. Override with `KUBEUI_PORT`.
 const DEFAULT_PORT: u16 = 7788;
 
+/// How often every context is re-polled.
+const POLL_INTERVAL: Duration = Duration::from_secs(3);
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("kubeui_server=info,kubeui_core=info,warn")),
+            // kube-client logs every failed connection at error level, which
+            // would fill the console once per backoff window for a dead cluster.
+            // We report the same failures with our own context, so quiet that
+            // crate unless the user asks for it with RUST_LOG.
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                EnvFilter::new("kubeui_server=info,kubeui_core=info,kube_client=off,warn")
+            }),
         )
         .with_target(false)
         .init();
@@ -36,19 +44,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|p| p.parse::<u16>().ok())
         .unwrap_or(DEFAULT_PORT);
 
-    let context = std::env::var("KUBEUI_CONTEXT").ok().filter(|c| !c.is_empty());
-
     println!("kubeUI: reading kubeconfig");
-    let cluster = Cluster::connect(context.as_deref()).await?;
+    let registry = Arc::new(Registry::load()?);
     println!(
-        "kubeUI: context {} (default namespace {})",
-        cluster.context(),
-        cluster.default_namespace()
+        "kubeUI: {} context(s), starting on {}",
+        registry.names().len(),
+        registry.current()
     );
 
-    let version = cluster.server_version().await;
-    if let Some(v) = &version {
-        println!("kubeUI: cluster reachable, server {v}");
+    // Connect the current context first. A failure here is not fatal: other
+    // contexts may still work, and the UI shows the broken one with a reason.
+    let mut current_ok = false;
+    match registry.state_for(registry.current()).await {
+        Ok(state) => {
+            state.prime_version().await;
+            match state.refresh().await {
+                Ok(snapshot) => {
+                    current_ok = true;
+                    println!(
+                        "kubeUI: {} reachable, {} nodes, {} pods, metrics {}",
+                        state.context(),
+                        snapshot.overview.node_count,
+                        snapshot.overview.pods.total,
+                        if snapshot.metrics.available {
+                            snapshot.metrics.source.as_str()
+                        } else {
+                            "unavailable"
+                        }
+                    );
+                }
+                Err(e) => println!(
+                    "kubeUI: {} connected but the first snapshot failed ({e}), retrying",
+                    state.context()
+                ),
+            }
+        }
+        Err(e) => println!(
+            "kubeUI: {} is not reachable ({e}); the UI will show it as down",
+            registry.current()
+        ),
+    }
+    if !current_ok && registry.names().len() == 1 {
+        println!("kubeUI: only one context exists and it is down; API will report it unreachable");
     }
 
     let token = match std::env::var("KUBEUI_TOKEN") {
@@ -63,32 +100,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("kubeUI: no ui/dist found, API only");
     }
 
-    let cluster_state = Arc::new(ClusterState::new(cluster));
-    cluster_state.prime_version().await;
-
-    // First snapshot before we accept traffic, so /api/overview is never empty
-    // on the first paint. Failure here is not fatal: the poller keeps retrying.
-    match cluster_state.refresh().await {
-        Ok(snapshot) => println!(
-            "kubeUI: snapshot ready, {} nodes, {} pods, metrics {}",
-            snapshot.overview.node_count,
-            snapshot.overview.pods.total,
-            if snapshot.metrics.available {
-                snapshot.metrics.source.as_str()
-            } else {
-                "unavailable"
-            }
-        ),
-        Err(e) => println!("kubeUI: first snapshot failed ({e}), retrying in background"),
-    }
-
-    let poller = cluster_state.spawn_poller();
-
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => listener,
         Err(e) => {
-            poller.abort();
             return Err(format!(
                 "could not bind {addr}: {e}. Is another kubeUI already running? Set KUBEUI_PORT to change the port."
             )
@@ -96,20 +111,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let poller = spawn_registry_poller(Arc::clone(&registry));
+    let shutdown = CancellationToken::new();
+
     let app_state = AppState {
-        cluster_state: Arc::clone(&cluster_state),
+        registry,
         token: token.clone(),
         port,
         ui_dir,
+        shutdown: shutdown.clone(),
     };
     let app = routes::router(app_state);
 
     let url = format!("http://127.0.0.1:{port}/");
-    let _ = std::fs::write("kubeui.port", format!("{port}\n"));
 
     println!();
     println!("  kubeUI  {url}");
     println!("  The page logs in by itself. No token to copy.");
+    println!("  Add ?context=<name> to any endpoint to read another cluster.");
     println!("  Press Ctrl+C to stop.");
     println!();
 
@@ -127,19 +146,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal());
+    .with_graceful_shutdown(shutdown_signal(shutdown.clone(), poller.abort_handle()));
 
-    if let Err(e) = serve.await {
-        poller.abort();
-        return Err(format!("server error: {e}").into());
+    tokio::select! {
+        result = serve => {
+            poller.abort();
+            if let Err(e) = result {
+                return Err(format!("server error: {e}").into());
+            }
+        }
+        _ = async {
+            shutdown.cancelled().await;
+            // Live browser streams used to keep graceful shutdown waiting forever.
+            // If a client stays connected, stop anyway after a short grace period.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        } => {
+            poller.abort();
+            println!("kubeUI: stopped");
+        }
     }
 
-    poller.abort();
     Ok(())
 }
 
+/// Poll every connected context on one ticker.
+///
+/// Only contexts the UI has touched are polled, so a large kubeconfig does not
+/// cost a request per cluster per tick.
+fn spawn_registry_poller(registry: Arc<Registry>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(POLL_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            registry.refresh_all().await;
+        }
+    })
+}
+
 /// Ctrl+C, and on Unix a SIGTERM, both stop the server cleanly.
-async fn shutdown_signal() {
+async fn shutdown_signal(shutdown: CancellationToken, poller: tokio::task::AbortHandle) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -162,8 +208,8 @@ async fn shutdown_signal() {
     }
 
     println!("\nkubeUI: shutting down");
-    // Give in-flight SSE clients a moment to see the socket close.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    shutdown.cancel();
+    poller.abort();
 }
 
 fn should_open_browser() -> bool {
@@ -234,6 +280,3 @@ fn find_ui_dir() -> Option<PathBuf> {
         .into_iter()
         .find(|dir| dir.join("index.html").is_file())
 }
-
-#[allow(dead_code)]
-fn _assert_connect_info_is_used(_: ConnectInfo<SocketAddr>) {}

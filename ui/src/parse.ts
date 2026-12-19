@@ -10,6 +10,8 @@ import type {
   Pod,
   PodDetail,
   Session,
+  ClusterRow,
+  ClustersReport,
   Workload,
 } from "./types.ts";
 
@@ -277,4 +279,52 @@ export function parseMetrics(value: unknown): Metrics {
 
 export function parseEvents(value: unknown): EventInfo[] {
   return asArray(value).map(parseEvent);
+}
+
+function flag(value: unknown): boolean {
+  if (value === true) return true;
+  const raw = text(value).toLowerCase();
+  return raw === "true" || raw === "ready" || raw === "healthy" || raw === "ok";
+}
+
+function parseClusterRow(value: unknown): ClusterRow {
+  const rec = asRecord(value);
+  const error = text(pick(rec, ["error", "message", "reason"]));
+  const reachableRaw = pick(rec, ["reachable", "ok"]);
+  const healthyRaw = pick(rec, ["healthy", "ready"]);
+  const reachable = reachableRaw === undefined ? !error : flag(reachableRaw);
+  return {
+    name: text(pick(rec, ["name", "context", "cluster"])),
+    reachable,
+    healthy: healthyRaw === undefined ? reachable && !error : flag(healthyRaw),
+    nodes: num(pick(rec, ["nodes", "nodeCount", "node_count"])),
+    nodesReady: num(pick(rec, ["nodesReady", "nodes_ready", "readyNodes", "ready_nodes"])),
+    pods: num(pick(rec, ["pods", "podCount", "pod_count"])),
+    podsRunning: num(pick(rec, ["podsRunning", "pods_running", "runningPods", "running_pods"])),
+    error,
+  };
+}
+
+export function parseClusters(value: unknown, source: ClustersReport["source"]): ClustersReport | null {
+  if (value === null || typeof value !== "object") return null;
+  const rec = asRecord(value);
+  const rows = Array.isArray(value) ? value : Array.isArray(rec.clusters) ? rec.clusters : null;
+  if (!rows) return null;
+  return {
+    current: text(pick(rec, ["current", "context"])),
+    clusters: rows.map(parseClusterRow).filter((row) => row.name),
+    source,
+  };
+}
+
+export function parseContexts(value: unknown): { current: string; contexts: string[] } {
+  const rec = asRecord(value);
+  const raw = Array.isArray(value) ? value : asArray(rec.contexts ?? rec.items);
+  const contexts = raw
+    .map((item) => (typeof item === "string" ? item : text(pick(asRecord(item), ["name", "context", "cluster"]))))
+    .filter(Boolean);
+  return {
+    current: text(pick(rec, ["current", "context"])),
+    contexts,
+  };
 }

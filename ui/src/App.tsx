@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
   apiMode,
+  fetchClusters,
   fetchEvents,
   fetchLogs,
   fetchMetrics,
@@ -10,12 +11,16 @@ import {
   fetchPods,
   fetchWorkloads,
   followLogs,
+  getSelectedContext,
   loadSession,
   ping,
+  setSelectedContext,
   watchStream,
 } from "./api.ts";
-import { parseRoute, routeHash } from "./route.ts";
+import { parseRoute, routeHash, withCluster } from "./route.ts";
 import type {
+  ClusterRow,
+  ClustersReport,
   EventInfo,
   Metrics,
   Namespace,
@@ -27,7 +32,7 @@ import type {
   Workload,
 } from "./types.ts";
 
-const SCREENS: Array<{ id: Route["screen"]; label: string; key: string }> = [
+const SCREENS: Array<{ id: Exclude<Route["screen"], "pod">; label: string; key: string }> = [
   { id: "overview", label: "overview", key: "1" },
   { id: "workloads", label: "workloads", key: "2" },
   { id: "pods", label: "pods", key: "3" },
@@ -42,6 +47,56 @@ function phaseClass(phase: string): string {
   return "";
 }
 
+function clusterOf(route: Route, fallback: string): string {
+  return route.cluster || fallback;
+}
+
+function isNodesPermissionError(message: string): boolean {
+  const text = message.toLowerCase();
+  if (!text) return false;
+  const nodes = text.includes("node");
+  const denied = text.includes("forbidden") || text.includes("cannot list") || text.includes("permission");
+  return nodes && denied;
+}
+
+function clusterReadable(row: ClusterRow | undefined): boolean {
+  if (!row) return true;
+  if (row.reachable) return true;
+  return isNodesPermissionError(row.error);
+}
+
+function warningId(cluster: string, message: string): string {
+  return `${cluster}::${message}`;
+}
+
+function readDismissedWarnings(): string[] {
+  try {
+    const raw = sessionStorage.getItem("kubeui.dismissedWarnings");
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(parsed) ? parsed.filter((item) => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function emptyOverview(context: string): Overview {
+  return {
+    context,
+    nodes: [],
+    namespaceCount: 0,
+    podsTotal: 0,
+    podsRunning: 0,
+    podsPending: 0,
+    podsFailed: 0,
+    deployments: 0,
+    statefulsets: 0,
+    daemonsets: 0,
+    jobs: 0,
+    cronjobs: 0,
+    warnings: [],
+  };
+}
+
 export default function App() {
   const [route, setRoute] = createSignal<Route>(parseRoute(location.hash));
   const storedNs = sessionStorage.getItem("kubeui.ns");
@@ -49,12 +104,17 @@ export default function App() {
   const [nsLocked, setNsLocked] = createSignal(storedNs !== null);
   const [namespaces, setNamespaces] = createSignal<Namespace[]>([]);
   const [mode, setMode] = createSignal<SourceMode>("down");
-  const [context, setContext] = createSignal("");
+  const [context, setContext] = createSignal(getSelectedContext());
+  const [clusters, setClusters] = createSignal<ClustersReport | null>(null);
+  const [expanded, setExpanded] = createSignal<Record<string, boolean>>({});
   const [error, setError] = createSignal("");
+  const [nodesWarning, setNodesWarning] = createSignal("");
+  const [dismissedWarnings, setDismissedWarnings] = createSignal<string[]>(readDismissedWarnings());
   const [filter, setFilter] = createSignal("");
   const [cursor, setCursor] = createSignal(0);
   const [help, setHelp] = createSignal(false);
   const [picker, setPicker] = createSignal(false);
+  const [nsFilter, setNsFilter] = createSignal("");
   const [overview, setOverview] = createSignal<Overview | null>(null);
   const [workloads, setWorkloads] = createSignal<Workload[]>([]);
   const [pods, setPods] = createSignal<Pod[]>([]);
@@ -67,59 +127,163 @@ export default function App() {
   const [follow, setFollow] = createSignal(true);
 
   const go = (next: Route) => {
-    setRoute(next);
+    const cluster = clusterOf(next, context() || clusters()?.current || "");
+    const resolved = cluster ? withCluster(next, cluster) : next;
+    if (resolved.cluster) {
+      setSelectedContext(resolved.cluster);
+      setContext(resolved.cluster);
+    }
+    setRoute(resolved);
     setCursor(0);
-    location.hash = routeHash(next);
+    location.hash = routeHash(resolved);
   };
 
   const visiblePods = createMemo(() => {
     const q = filter().trim().toLowerCase();
-    return pods().filter((pod) => !q || `${pod.name} ${pod.namespace} ${pod.node} ${pod.phase}`.toLowerCase().includes(q));
+    return pods().filter((pod) => !q || `${pod.name} ${pod.namespace} ${pod.node} ${pod.phase} ${pod.ready} ${pod.restarts}`.toLowerCase().includes(q));
   });
 
   const visibleWorkloads = createMemo(() => {
     const q = filter().trim().toLowerCase();
-    return workloads().filter((row) => !q || `${row.kind} ${row.name} ${row.namespace}`.toLowerCase().includes(q));
+    return workloads().filter((row) => !q || `${row.kind} ${row.name} ${row.namespace} ${row.ready}`.toLowerCase().includes(q));
   });
 
+  const clusterRows = createMemo(() => clusters()?.clusters ?? []);
+
+  const isExpanded = (name: string) => {
+    const map = expanded();
+    if (name in map) return map[name];
+    return name === (route().cluster || clusters()?.current);
+  };
+
+  const toggleCluster = (name: string) => {
+    setExpanded((map) => ({ ...map, [name]: !isExpanded(name) }));
+  };
+
+  const openScreen = (cluster: string, screen: Exclude<Route["screen"], "pod">) => {
+    setExpanded((map) => ({ ...map, [cluster]: true }));
+    go({ cluster, screen });
+  };
+
+  const showNodesWarning = (cluster: string, message: string) => {
+    if (!message || dismissedWarnings().includes(warningId(cluster, message))) {
+      setNodesWarning("");
+      return;
+    }
+    setNodesWarning(message);
+  };
+
+  const dismissNodesWarning = () => {
+    const message = nodesWarning();
+    const cluster = context();
+    if (message && cluster) {
+      const next = [...new Set([...dismissedWarnings(), warningId(cluster, message)])];
+      setDismissedWarnings(next);
+      sessionStorage.setItem("kubeui.dismissedWarnings", JSON.stringify(next));
+    }
+    setNodesWarning("");
+  };
+
+  let refreshSeq = 0;
+
   async function refresh() {
+    const seq = ++refreshSeq;
     setError("");
     try {
       const session = await loadSession();
+      if (seq !== refreshSeq) return;
       setMode(apiMode());
-      setContext(session.context);
+      const report = await fetchClusters();
+      if (seq !== refreshSeq) return;
+      setClusters(report);
+      const current = route();
+      const selected = current.cluster || report.current || session.context;
+      if (!current.cluster && selected) {
+        go(withCluster(current, selected));
+        return;
+      }
+      if (selected) {
+        setSelectedContext(selected);
+        setContext(selected);
+      }
+      const row = report.clusters.find((item) => item.name === selected);
+      if (row && !clusterReadable(row)) {
+        setOverview(null);
+        setWorkloads([]);
+        setPods([]);
+        setEvents([]);
+        setDetail(null);
+        setMetrics(null);
+        setNodesWarning("");
+        setError(row.error || `${selected} is unreachable`);
+        setMode(apiMode());
+        return;
+      }
+      if (row?.error && (isNodesPermissionError(row.error) || row.reachable)) {
+        showNodesWarning(selected, row.error);
+      } else {
+        setNodesWarning("");
+      }
       if (!nsLocked() && session.namespace) {
         setNamespace(session.namespace);
         setNsLocked(true);
       }
       const nextNamespaces = await fetchNamespaces();
+      if (seq !== refreshSeq) return;
       setNamespaces(nextNamespaces);
-      const selected = namespace();
-      if (selected && !nextNamespaces.some((item) => item.name === selected)) {
+      const ns = namespace();
+      if (ns && !nextNamespaces.some((item) => item.name === ns)) {
         setNamespace("");
         setNsLocked(false);
         sessionStorage.removeItem("kubeui.ns");
       }
-      const current = route();
       if (current.screen === "overview") {
-        setOverview(await fetchOverview());
-        setEvents(await fetchEvents(namespace()));
+        try {
+          const nextOverview = await fetchOverview();
+          if (seq !== refreshSeq) return;
+          setOverview(nextOverview);
+        } catch (err) {
+          if (seq !== refreshSeq) return;
+          const message = err instanceof Error ? err.message : "overview failed";
+          if (!isNodesPermissionError(message)) throw err;
+          const currentOverview = overview();
+          setOverview({
+            ...(currentOverview ?? emptyOverview(selected)),
+            context: selected,
+            nodes: [],
+            namespaceCount: namespaces().length || currentOverview?.namespaceCount || 0,
+          });
+          showNodesWarning(selected, message);
+        }
+        const nextEvents = await fetchEvents(ns);
+        if (seq !== refreshSeq) return;
+        setEvents(nextEvents);
       } else if (current.screen === "workloads") {
-        setWorkloads(await fetchWorkloads(namespace()));
+        const rows = await fetchWorkloads(ns);
+        if (seq !== refreshSeq) return;
+        setWorkloads(rows);
       } else if (current.screen === "pods") {
-        setPods(await fetchPods(namespace()));
+        const rows = await fetchPods(ns);
+        if (seq !== refreshSeq) return;
+        setPods(rows);
       } else if (current.screen === "pod") {
         const pod = await fetchPod(current.namespace, current.name);
+        if (seq !== refreshSeq) return;
         setDetail(pod);
         if (!container() && pod.containers[0]) setContainer(pod.containers[0].name);
         if (!follow() || previous()) setLogs(await fetchLogs(current.namespace, current.name, container(), previous()));
         else if (!logs()) setLogs(await fetchLogs(current.namespace, current.name, container() || pod.containers[0]?.name || "", false));
       } else if (current.screen === "metrics") {
-        setMetrics(await fetchMetrics());
+        const nextMetrics = await fetchMetrics();
+        if (seq !== refreshSeq) return;
+        setMetrics(nextMetrics);
       }
+      if (seq !== refreshSeq) return;
       setMode(apiMode());
     } catch (err) {
+      if (seq !== refreshSeq) return;
       setMode(await ping());
+      if (seq !== refreshSeq) return;
       setError(err instanceof Error ? err.message : "request failed");
     }
   }
@@ -128,15 +292,11 @@ export default function App() {
     const onHash = () => setRoute(parseRoute(location.hash));
     window.addEventListener("hashchange", onHash);
     void refresh();
-    const stopStream = watchStream(() => {
-      void refresh();
-    });
     const poll = window.setInterval(() => {
       void refresh();
     }, 8000);
     onCleanup(() => {
       window.removeEventListener("hashchange", onHash);
-      stopStream();
       window.clearInterval(poll);
     });
   });
@@ -145,6 +305,14 @@ export default function App() {
     route();
     namespace();
     void refresh();
+  });
+
+  createEffect(() => {
+    context();
+    const stopStream = watchStream(() => {
+      void refresh();
+    });
+    onCleanup(() => stopStream());
   });
 
   createEffect(() => {
@@ -184,7 +352,7 @@ export default function App() {
       if (event.key === "Escape") {
         if (help()) setHelp(false);
         else if (picker()) setPicker(false);
-        else if (route().screen === "pod") go({ screen: "pods" });
+        else if (route().screen === "pod") go({ cluster: route().cluster, screen: "pods" });
         return;
       }
       if (typing) return;
@@ -193,6 +361,8 @@ export default function App() {
         return;
       }
       if (event.key === "n") {
+        event.preventDefault();
+        setNsFilter("");
         setPicker(true);
         return;
       }
@@ -205,10 +375,11 @@ export default function App() {
         void refresh();
         return;
       }
-      if (event.key === "1") go({ screen: "overview" });
-      if (event.key === "2") go({ screen: "workloads" });
-      if (event.key === "3") go({ screen: "pods" });
-      if (event.key === "5") go({ screen: "metrics" });
+      const cluster = clusterOf(route(), context());
+      if (event.key === "1") go({ cluster, screen: "overview" });
+      if (event.key === "2") go({ cluster, screen: "workloads" });
+      if (event.key === "3") go({ cluster, screen: "pods" });
+      if (event.key === "5") go({ cluster, screen: "metrics" });
       const rows = route().screen === "workloads" ? visibleWorkloads() : visiblePods();
       if (event.key === "j" || event.key === "ArrowDown") {
         event.preventDefault();
@@ -220,20 +391,36 @@ export default function App() {
       }
       if (event.key === "Enter" && route().screen === "pods") {
         const pod = visiblePods()[cursor()];
-        if (pod) go({ screen: "pod", namespace: pod.namespace, name: pod.name });
+        if (pod) go({ cluster: route().cluster, screen: "pod", namespace: pod.namespace, name: pod.name });
       }
     };
     window.addEventListener("keydown", onKey);
     onCleanup(() => window.removeEventListener("keydown", onKey));
   });
 
+  const visibleNamespaces = createMemo(() => {
+    const q = nsFilter().trim().toLowerCase();
+    return namespaces().filter((item) => !q || item.name.toLowerCase().includes(q));
+  });
+
+  const openPicker = () => {
+    setNsFilter("");
+    setPicker(true);
+  };
+
   const chooseNs = (name: string) => {
     setNamespace(name);
     setNsLocked(true);
     sessionStorage.setItem("kubeui.ns", name);
     setPicker(false);
+    setNsFilter("");
     setCursor(0);
   };
+
+  createEffect(() => {
+    if (!picker()) return;
+    queueMicrotask(() => document.getElementById("ns-filter")?.focus());
+  });
 
   return (
     <div class="app">
@@ -241,7 +428,7 @@ export default function App() {
         <span class="brand">kubeUI</span>
         <span class="muted">{context() || "no context"}</span>
         <span class="grow" />
-        <button type="button" onClick={() => setPicker(true)}>
+        <button type="button" onClick={() => openPicker()}>
           ns:{namespace() || "all"}
         </button>
         <span class={mode() === "live" ? "ok" : mode() === "mock" ? "warn" : "bad"}>{mode()}</span>
@@ -249,16 +436,15 @@ export default function App() {
 
       <div class="shell">
         <nav class="side">
-          <For each={SCREENS}>
-            {(item) => (
-              <button
-                type="button"
-                class={`nav-item ${route().screen === item.id || (item.id === "pods" && route().screen === "pod") ? "active" : ""}`}
-                onClick={() => go({ screen: item.id } as Route)}
-              >
-                <span>{item.label}</span>
-                <kbd>{item.key}</kbd>
-              </button>
+          <For each={clusterRows()} fallback={<div class="empty">waiting for clusters</div>}>
+            {(cluster) => (
+              <ClusterGroup
+                cluster={cluster}
+                expanded={isExpanded(cluster.name)}
+                route={route()}
+                onToggle={() => toggleCluster(cluster.name)}
+                onOpen={(screen) => openScreen(cluster.name, screen)}
+              />
             )}
           </For>
         </nav>
@@ -273,6 +459,17 @@ export default function App() {
           <Show when={error()}>
             <div class="banner down">{error()}</div>
           </Show>
+          <Show when={nodesWarning()}>
+            <div class="banner warn">
+              <span>{nodesWarning()}</span>
+              <button type="button" class="banner-close" onClick={() => dismissNodesWarning()} aria-label="close warning">
+                close
+              </button>
+            </div>
+          </Show>
+          <Show when={clusters()?.source === "fallback"}>
+            <div class="banner fallback">Live /api/clusters is not ready. The sidebar uses the live context list.</div>
+          </Show>
 
           <Show when={route().screen === "overview"}>
             <OverviewView overview={overview()} events={events()} />
@@ -280,17 +477,24 @@ export default function App() {
           <Show when={route().screen === "workloads"}>
             <div class="toolbar">
               <input id="filter" value={filter()} placeholder="filter /" onInput={(e) => setFilter(e.currentTarget.value)} />
+              <span class="muted">{visibleWorkloads().length}{filter().trim() ? ` of ${workloads().length}` : ""}</span>
             </div>
-            <WorkloadTable rows={visibleWorkloads()} cursor={cursor()} />
+            <WorkloadTable
+              rows={visibleWorkloads()}
+              cursor={cursor()}
+              empty={filter().trim() ? "no matching workloads" : workloads().length === 0 ? "no workloads" : "waiting for workloads"}
+            />
           </Show>
           <Show when={route().screen === "pods"}>
             <div class="toolbar">
               <input id="filter" value={filter()} placeholder="filter /" onInput={(e) => setFilter(e.currentTarget.value)} />
+              <span class="muted">{visiblePods().length}{filter().trim() ? ` of ${pods().length}` : ""}</span>
             </div>
             <PodTable
               rows={visiblePods()}
               cursor={cursor()}
-              onOpen={(pod) => go({ screen: "pod", namespace: pod.namespace, name: pod.name })}
+              empty={filter().trim() ? "no matching pods" : "no pods"}
+              onOpen={(pod) => go({ cluster: route().cluster, screen: "pod", namespace: pod.namespace, name: pod.name })}
             />
           </Show>
           <Show when={route().screen === "pod"}>
@@ -326,16 +530,24 @@ export default function App() {
         <div class="overlay" onClick={() => setPicker(false)}>
           <div class="picker" onClick={(e) => e.stopPropagation()}>
             <h2>namespace</h2>
+            <input
+              id="ns-filter"
+              value={nsFilter()}
+              placeholder="filter namespaces"
+              onInput={(e) => setNsFilter(e.currentTarget.value)}
+            />
             <button type="button" class={!namespace() ? "active" : ""} onClick={() => chooseNs("")}>
               all
             </button>
-            <For each={namespaces()}>
-              {(item) => (
-                <button type="button" class={namespace() === item.name ? "active" : ""} onClick={() => chooseNs(item.name)}>
-                  {item.name}
-                </button>
-              )}
-            </For>
+            <div class="picker-list">
+              <For each={visibleNamespaces()} fallback={<div class="empty">no matching namespaces</div>}>
+                {(item) => (
+                  <button type="button" class={namespace() === item.name ? "active" : ""} onClick={() => chooseNs(item.name)}>
+                    {item.name}
+                  </button>
+                )}
+              </For>
+            </div>
           </div>
         </div>
       </Show>
@@ -349,6 +561,44 @@ export default function App() {
             <p>n namespace · / filter · r refresh · ? close</p>
           </div>
         </div>
+      </Show>
+    </div>
+  );
+}
+
+function ClusterGroup(props: {
+  cluster: ClusterRow;
+  expanded: boolean;
+  route: Route;
+  onToggle: () => void;
+  onOpen: (screen: Exclude<Route["screen"], "pod">) => void;
+}) {
+  const active = (screen: Exclude<Route["screen"], "pod">) =>
+    props.route.cluster === props.cluster.name && (props.route.screen === screen || (screen === "pods" && props.route.screen === "pod"));
+  return (
+    <div class="cluster-group">
+      <button
+        type="button"
+        class={`cluster-name ${clusterReadable(props.cluster) ? "" : "dead"}`}
+        title={props.cluster.error || props.cluster.name}
+        onClick={() => props.onToggle()}
+      >
+        <span>{props.cluster.name}</span>
+        <span>{props.expanded ? "▾" : "▸"}</span>
+      </button>
+      <Show when={props.expanded}>
+        <For each={SCREENS}>
+          {(item) => (
+            <button
+              type="button"
+              class={`nav-item child ${active(item.id) ? "active" : ""}`}
+              onClick={() => props.onOpen(item.id)}
+            >
+              <span>{item.label}</span>
+              <kbd>{item.key}</kbd>
+            </button>
+          )}
+        </For>
       </Show>
     </div>
   );
@@ -413,7 +663,7 @@ function OverviewView(props: { overview: Overview | null; events: EventInfo[] })
   );
 }
 
-function WorkloadTable(props: { rows: Workload[]; cursor: number }) {
+function WorkloadTable(props: { rows: Workload[]; cursor: number; empty: string }) {
   return (
     <section class="panel">
       <h2>workloads</h2>
@@ -422,7 +672,7 @@ function WorkloadTable(props: { rows: Workload[]; cursor: number }) {
           <tr><th>kind</th><th>name</th><th>ns</th><th>ready</th><th>up-to-date</th><th>available</th><th>age</th></tr>
         </thead>
         <tbody>
-          <For each={props.rows} fallback={<tr><td colspan="7" class="empty">waiting for workloads</td></tr>}>
+          <For each={props.rows} fallback={<tr><td colspan="7" class="empty">{props.empty}</td></tr>}>
             {(row, index) => (
               <tr class={index() === props.cursor ? "cursor selected" : ""}>
                 <td>{row.kind}</td>
@@ -441,7 +691,7 @@ function WorkloadTable(props: { rows: Workload[]; cursor: number }) {
   );
 }
 
-function PodTable(props: { rows: Pod[]; cursor: number; onOpen: (pod: Pod) => void }) {
+function PodTable(props: { rows: Pod[]; cursor: number; empty: string; onOpen: (pod: Pod) => void }) {
   return (
     <section class="panel">
       <h2>pods</h2>
@@ -450,7 +700,7 @@ function PodTable(props: { rows: Pod[]; cursor: number; onOpen: (pod: Pod) => vo
           <tr><th>name</th><th>ns</th><th>status</th><th>ready</th><th>restarts</th><th>age</th><th>node</th><th>cpu</th><th>mem</th></tr>
         </thead>
         <tbody>
-          <For each={props.rows} fallback={<tr><td colspan="9" class="empty">no pods</td></tr>}>
+          <For each={props.rows} fallback={<tr><td colspan="9" class="empty">{props.empty}</td></tr>}>
             {(pod, index) => (
               <tr class={index() === props.cursor ? "cursor selected" : ""} onClick={() => props.onOpen(pod)}>
                 <td>{pod.name}</td>

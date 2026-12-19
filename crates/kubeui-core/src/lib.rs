@@ -8,9 +8,11 @@ pub mod logs;
 pub mod metrics;
 pub mod model;
 pub mod overview;
+pub mod registry;
 pub mod state;
 pub mod util;
 
 pub use client::Cluster;
 pub use error::{Error, Result};
+pub use registry::{ClusterStatus, Registry};
 pub use state::ClusterState;

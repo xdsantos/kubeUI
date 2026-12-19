@@ -25,6 +25,30 @@ pub struct NamespaceEntry {
     pub name: String,
 }
 
+/// One row of `GET /api/clusters`: every context in the merged kubeconfig.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClusterEntry {
+    pub name: String,
+    pub reachable: bool,
+    pub healthy: bool,
+    pub nodes: usize,
+    /// `nodesReady` in the contract.
+    #[serde(rename = "nodesReady")]
+    pub nodes_ready: usize,
+    pub pods: usize,
+    /// `podsRunning` in the contract.
+    #[serde(rename = "podsRunning")]
+    pub pods_running: usize,
+    pub error: Option<String>,
+}
+
+/// `GET /api/clusters`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClusterList {
+    pub current: String,
+    pub clusters: Vec<ClusterEntry>,
+}
+
 // ---------------------------------------------------------------------------
 // Overview
 // ---------------------------------------------------------------------------
@@ -43,6 +67,9 @@ pub struct Overview {
     pub workloads: WorkloadCounts,
     pub warning_events: Vec<EventEntry>,
     pub metrics: MetricsStatus,
+    /// One-line warning about a partial read, for example nodes being forbidden.
+    /// The snapshot is still usable; the UI shows this next to the cluster.
+    pub warning: Option<String>,
     /// RFC3339 time this snapshot was assembled.
     pub sampled_at: String,
 }
@@ -424,6 +451,7 @@ mod tests {
                 source: MetricsSource::None,
                 reason: None,
             },
+            warning: None,
             sampled_at: "2026-01-01T00:00:00Z".into(),
         };
         let v: serde_json::Value = serde_json::to_value(&ov).unwrap();

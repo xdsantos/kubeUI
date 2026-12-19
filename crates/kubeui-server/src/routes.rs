@@ -1,6 +1,7 @@
 //! HTTP + SSE API, loopback only.
 //!
-//! Every route is a GET. The only state that changes is our own snapshot cache.
+//! Every route is a GET. Every data route accepts an optional `?context=<name>`;
+//! without it, the current context is used. Only our own snapshot cache changes.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -23,8 +24,11 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 
 use kubeui_core::logs::{self, LogOptions};
-use kubeui_core::model::{ApiError, Contexts, NamespaceEntry, PodDetail, Session, Workloads};
+use kubeui_core::model::{
+    ApiError, ClusterEntry, ClusterList, Contexts, NamespaceEntry, PodDetail, Session, Workloads,
+};
 use kubeui_core::overview;
+use kubeui_core::registry::{self, Registry};
 use kubeui_core::util::{validate_name, validate_namespace};
 use kubeui_core::{metrics, state, ClusterState, Error};
 
@@ -33,10 +37,12 @@ use crate::security::{self, Token};
 /// Everything a handler needs.
 #[derive(Clone)]
 pub struct AppState {
-    pub cluster_state: Arc<ClusterState>,
+    pub registry: Arc<Registry>,
     pub token: Token,
     pub port: u16,
     pub ui_dir: Option<PathBuf>,
+    /// Cancelled on Ctrl+C so live streams end and shutdown can finish.
+    pub shutdown: CancellationToken,
 }
 
 /// Build the router. `ui_dir` is served at `/` when it exists.
@@ -45,6 +51,7 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/session", get(session))
         .route("/contexts", get(contexts))
+        .route("/clusters", get(clusters))
         .route("/overview", get(overview_handler))
         .route("/namespaces", get(namespaces))
         .route("/workloads", get(workloads))
@@ -87,6 +94,41 @@ pub fn router(state: AppState) -> Router {
 }
 
 // ---------------------------------------------------------------------------
+// Context resolution
+// ---------------------------------------------------------------------------
+
+/// Resolve `?context=` to a state, connecting on first use.
+///
+/// An unknown name is a 400, not a silent fallback: the UI should learn that its
+/// saved selection is stale.
+async fn state_for(
+    app: &AppState,
+    requested: Option<&str>,
+) -> Result<Arc<ClusterState>, ApiFailure> {
+    let name = match requested {
+        Some(name) if !name.trim().is_empty() => name.trim(),
+        _ => app.registry.current(),
+    };
+
+    if !app.registry.knows(name) {
+        return Err(ApiFailure::from(Error::BadRequest(format!(
+            "unknown context {name}"
+        ))));
+    }
+
+    app.registry.state_for(name).await.map_err(ApiFailure::from)
+}
+
+/// Query shared by every data route.
+#[derive(Debug, Default, Deserialize)]
+struct ScopeQuery {
+    #[serde(default)]
+    context: Option<String>,
+    #[serde(default)]
+    namespace: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
 // Guard
 // ---------------------------------------------------------------------------
 
@@ -111,9 +153,9 @@ async fn guard(
         return fail(StatusCode::FORBIDDEN, "origin", "unexpected Origin header");
     }
 
-    // 3. Token. Health is open so the UI can detect a live server before it has
-    //    the token; it carries no cluster data. The path here is already
-    //    stripped of the `/api` prefix by `nest`.
+    // 3. Token. Health is open so the UI can detect a live server. Session is
+    //    open so the page can log in by itself. Neither path returns cluster
+    //    lists. The path here is already stripped of the `/api` prefix by `nest`.
     if req.uri().path() != "/health" && req.uri().path() != "/session" {
         let query_token = query_param(req.uri().query(), "token");
         match security::presented_token(req.headers(), query_token.as_deref()) {
@@ -210,37 +252,73 @@ async fn health() -> impl IntoResponse {
 }
 
 async fn session(State(state): State<AppState>) -> Response {
-    let cluster = state.cluster_state.cluster();
-    let namespace = if cluster.default_namespace().is_empty() {
-        "default".to_string()
-    } else {
-        cluster.default_namespace().to_string()
+    let current = state.registry.current();
+    let namespace = match state.registry.connected(current).await {
+        Some(cluster_state) => {
+            let ns = cluster_state.cluster().default_namespace();
+            if ns.is_empty() {
+                "default".to_string()
+            } else {
+                ns.to_string()
+            }
+        }
+        None => "default".to_string(),
     };
     Json(Session {
         token: state.token.as_str().to_string(),
-        context: cluster.context().to_string(),
+        context: current.to_string(),
         namespace,
     })
     .into_response()
 }
 
 async fn contexts(State(state): State<AppState>) -> Response {
-    let cluster = state.cluster_state.cluster();
-    match cluster.contexts() {
-        Ok((current, contexts)) => Json(Contexts { current, contexts }).into_response(),
-        Err(e) => ApiFailure::from(e).into_response(),
-    }
+    Json(Contexts {
+        current: state.registry.current().to_string(),
+        contexts: state.registry.names().to_vec(),
+    })
+    .into_response()
 }
 
-async fn overview_handler(State(state): State<AppState>) -> Response {
-    match state.cluster_state.snapshot().await {
+async fn clusters(State(state): State<AppState>) -> Response {
+    let statuses = state.registry.statuses().await;
+    let clusters: Vec<ClusterEntry> = statuses
+        .into_iter()
+        .map(|s| ClusterEntry {
+            name: s.name,
+            reachable: s.reachable,
+            healthy: s.healthy,
+            nodes: s.nodes,
+            nodes_ready: s.nodes_ready,
+            pods: s.pods,
+            pods_running: s.pods_running,
+            error: s.error,
+        })
+        .collect();
+    Json(ClusterList {
+        current: state.registry.current().to_string(),
+        clusters,
+    })
+    .into_response()
+}
+
+async fn overview_handler(State(state): State<AppState>, Query(q): Query<ScopeQuery>) -> Response {
+    let cluster_state = match state_for(&state, q.context.as_deref()).await {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+    match cluster_state.snapshot().await {
         Some(snapshot) => Json(snapshot.overview).into_response(),
         None => ApiFailure::from(Error::NotReady).into_response(),
     }
 }
 
-async fn namespaces(State(state): State<AppState>) -> Response {
-    match state.cluster_state.cluster().namespaces().await {
+async fn namespaces(State(state): State<AppState>, Query(q): Query<ScopeQuery>) -> Response {
+    let cluster_state = match state_for(&state, q.context.as_deref()).await {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+    match cluster_state.cluster().namespaces().await {
         Ok(items) => {
             let mut names: Vec<NamespaceEntry> = items
                 .into_iter()
@@ -253,25 +331,24 @@ async fn namespaces(State(state): State<AppState>) -> Response {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct NamespaceQuery {
-    #[serde(default)]
-    namespace: Option<String>,
-}
-
-async fn workloads(State(state): State<AppState>, Query(q): Query<NamespaceQuery>) -> Response {
-    let cluster = state.cluster_state.cluster();
-    let ns = match resolve_namespace(&state, q.namespace) {
+async fn workloads(State(state): State<AppState>, Query(q): Query<ScopeQuery>) -> Response {
+    let cluster_state = match state_for(&state, q.context.as_deref()).await {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+    let cluster = cluster_state.cluster();
+    let namespace = match optional_namespace(q.namespace) {
         Ok(ns) => ns,
         Err(e) => return ApiFailure::from(e).into_response(),
     };
+    let ns = namespace.as_deref();
 
     let (deployments, statefulsets, daemonsets, jobs, cronjobs) = tokio::join!(
-        cluster.deployments(Some(&ns)),
-        cluster.statefulsets(Some(&ns)),
-        cluster.daemonsets(Some(&ns)),
-        cluster.jobs(Some(&ns)),
-        cluster.cronjobs(Some(&ns)),
+        cluster.deployments(ns),
+        cluster.statefulsets(ns),
+        cluster.daemonsets(ns),
+        cluster.jobs(ns),
+        cluster.cronjobs(ns),
     );
 
     let now = chrono::Utc::now();
@@ -285,7 +362,7 @@ async fn workloads(State(state): State<AppState>, Query(q): Query<NamespaceQuery
         };
 
     let mut payload = Workloads {
-        namespace: ns,
+        namespace: namespace.unwrap_or_else(|| "all".to_string()),
         deployments: deployments.iter().map(|d| overview::deployment_entry(d, now)).collect(),
         statefulsets: statefulsets
             .iter()
@@ -303,14 +380,16 @@ async fn workloads(State(state): State<AppState>, Query(q): Query<NamespaceQuery
     Json(payload).into_response()
 }
 
-async fn pods(State(state): State<AppState>, Query(q): Query<NamespaceQuery>) -> Response {
-    let cluster = state.cluster_state.cluster();
-    let namespace = match q.namespace {
-        Some(ns) if !ns.is_empty() && ns != "all" => match validate_namespace(&ns) {
-            Ok(()) => Some(ns),
-            Err(e) => return ApiFailure::from(e).into_response(),
-        },
-        _ => None,
+async fn pods(State(state): State<AppState>, Query(q): Query<ScopeQuery>) -> Response {
+    let cluster_state = match state_for(&state, q.context.as_deref()).await {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+    let cluster = cluster_state.cluster();
+
+    let namespace = match optional_namespace(q.namespace) {
+        Ok(ns) => ns,
+        Err(e) => return ApiFailure::from(e).into_response(),
     };
 
     let pods = match cluster.pods(namespace.as_deref()).await {
@@ -318,7 +397,7 @@ async fn pods(State(state): State<AppState>, Query(q): Query<NamespaceQuery>) ->
         Err(e) => return ApiFailure::from(e).into_response(),
     };
 
-    let snapshot = state.cluster_state.snapshot().await;
+    let snapshot = cluster_state.snapshot().await;
     let usage = snapshot.as_ref().map(|s| &s.metrics);
     let now = chrono::Utc::now();
 
@@ -327,11 +406,8 @@ async fn pods(State(state): State<AppState>, Query(q): Query<NamespaceQuery>) ->
         .map(|pod| {
             let mut summary = overview::pod_summary(pod, now);
             if let Some(report) = usage {
-                if let Some((cpu, mem)) = state::usage_for(
-                    report,
-                    &summary.namespace,
-                    &summary.name,
-                ) {
+                if let Some((cpu, mem)) = state::usage_for(report, &summary.namespace, &summary.name)
+                {
                     summary.cpu_millis = Some(cpu);
                     summary.memory_bytes = Some(mem);
                 }
@@ -350,12 +426,18 @@ async fn pods(State(state): State<AppState>, Query(q): Query<NamespaceQuery>) ->
 async fn pod_detail(
     State(state): State<AppState>,
     Path((namespace, name)): Path<(String, String)>,
+    Query(q): Query<ScopeQuery>,
 ) -> Response {
     if let Err(e) = validate_namespace(&namespace).and_then(|_| validate_name(&name)) {
         return ApiFailure::from(e).into_response();
     }
 
-    let cluster = state.cluster_state.cluster();
+    let cluster_state = match state_for(&state, q.context.as_deref()).await {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+    let cluster = cluster_state.cluster();
+
     let pod = match cluster.pod(&namespace, &name).await {
         Ok(p) => p,
         Err(e) => return ApiFailure::from(e).into_response(),
@@ -365,7 +447,7 @@ async fn pod_detail(
         .await
         .unwrap_or_default();
 
-    let snapshot = state.cluster_state.snapshot().await;
+    let snapshot = cluster_state.snapshot().await;
     let usage = snapshot
         .as_ref()
         .and_then(|s| state::usage_for(&s.metrics, &namespace, &name));
@@ -376,6 +458,8 @@ async fn pod_detail(
 
 #[derive(Debug, Deserialize)]
 struct LogQuery {
+    #[serde(default)]
+    context: Option<String>,
     #[serde(default)]
     container: Option<String>,
     #[serde(default)]
@@ -402,6 +486,11 @@ async fn pod_logs(
         return ApiFailure::from(e).into_response();
     }
 
+    let cluster_state = match state_for(&state, q.context.as_deref()).await {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+
     let container = match q.container.as_deref() {
         Some(c) if !c.is_empty() => match validate_name(c) {
             Ok(()) => Some(c.to_string()),
@@ -419,7 +508,7 @@ async fn pod_logs(
     .clamped();
 
     if !truthy(&q.follow) {
-        return match logs::fetch(state.cluster_state.cluster(), &namespace, &name, &opts).await {
+        return match logs::fetch(cluster_state.cluster(), &namespace, &name, &opts).await {
             Ok(text) => (
                 [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
                 text,
@@ -430,8 +519,14 @@ async fn pod_logs(
     }
 
     let cancel = CancellationToken::new();
+    let shutdown = state.shutdown.clone();
+    let cancel_on_shutdown = cancel.clone();
+    tokio::spawn(async move {
+        shutdown.cancelled().await;
+        cancel_on_shutdown.cancel();
+    });
     let rx = logs::stream(
-        state.cluster_state.cluster(),
+        cluster_state.cluster(),
         &namespace,
         &name,
         opts,
@@ -475,17 +570,18 @@ fn async_stream_lines(
     }
 }
 
-async fn events(State(state): State<AppState>, Query(q): Query<NamespaceQuery>) -> Response {
-    let cluster = state.cluster_state.cluster();
-    let namespace = match q.namespace {
-        Some(ns) if !ns.is_empty() && ns != "all" => match validate_namespace(&ns) {
-            Ok(()) => Some(ns),
-            Err(e) => return ApiFailure::from(e).into_response(),
-        },
-        _ => None,
+async fn events(State(state): State<AppState>, Query(q): Query<ScopeQuery>) -> Response {
+    let cluster_state = match state_for(&state, q.context.as_deref()).await {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
     };
 
-    match cluster.events(namespace.as_deref()).await {
+    let namespace = match optional_namespace(q.namespace) {
+        Ok(ns) => ns,
+        Err(e) => return ApiFailure::from(e).into_response(),
+    };
+
+    match cluster_state.cluster().events(namespace.as_deref()).await {
         Ok(items) => {
             let now = chrono::Utc::now();
             let mut entries: Vec<_> = items
@@ -507,23 +603,40 @@ async fn events(State(state): State<AppState>, Query(q): Query<NamespaceQuery>) 
     }
 }
 
-async fn metrics_handler(State(state): State<AppState>) -> Response {
+async fn metrics_handler(State(state): State<AppState>, Query(q): Query<ScopeQuery>) -> Response {
+    let cluster_state = match state_for(&state, q.context.as_deref()).await {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+
     // The poller already collects metrics; fall back to a direct read before the
     // first pass completes so `/api/metrics` is useful immediately.
-    if let Some(snapshot) = state.cluster_state.snapshot().await {
+    if let Some(snapshot) = cluster_state.snapshot().await {
         return Json(snapshot.metrics).into_response();
     }
 
-    let cluster = state.cluster_state.cluster();
-    let nodes = match cluster.nodes().await {
-        Ok(nodes) => nodes,
-        Err(e) => return ApiFailure::from(e).into_response(),
+    let cluster = cluster_state.cluster();
+    // A forbidden node list must not blank the metrics page: pod metrics may still
+    // be allowed. Missing node names only means node-level rows are absent.
+    let (nodes, node_warning) = match cluster.nodes().await {
+        Ok(nodes) => (nodes, None),
+        Err(e) => {
+            let warning = kubeui_core::state::node_read_warning(&e);
+            (Vec::new(), Some(warning))
+        }
     };
     let node_names: Vec<String> = nodes
         .iter()
         .filter_map(|n| n.metadata.name.clone())
         .collect();
     let mut report = metrics::collect(cluster, &node_names, true).await;
+    if let Some(warning) = node_warning {
+        // Keep any existing metrics reason, but say why node rows are missing.
+        report.reason = Some(match report.reason.take() {
+            Some(existing) => format!("{existing}; {warning}"),
+            None => warning,
+        });
+    }
 
     let mut capacity = std::collections::BTreeMap::new();
     for node in &nodes {
@@ -547,17 +660,24 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
     Json(report).into_response()
 }
 
-async fn stream(State(state): State<AppState>) -> Response {
-    let rx = state.cluster_state.subscribe();
+async fn stream(State(state): State<AppState>, Query(q): Query<ScopeQuery>) -> Response {
+    let cluster_state = match state_for(&state, q.context.as_deref()).await {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+    let rx = cluster_state.subscribe();
+    let shutdown = state.shutdown.clone();
 
     // Send the current snapshot immediately so the UI has data before the next tick.
-    let initial = state.cluster_state.snapshot().await;
+    let initial = cluster_state.snapshot().await;
+    let context = cluster_state.context().to_string();
     let live = BroadcastStream::new(rx);
 
     let stream = async_stream::stream! {
         if let Some(snapshot) = initial {
             let payload = serde_json::json!({
                 "event": "snapshot",
+                "context": context,
                 "seq": snapshot.seq,
                 "sampled_at": snapshot.sampled_at,
                 "overview": snapshot.overview,
@@ -567,20 +687,26 @@ async fn stream(State(state): State<AppState>) -> Response {
 
         let mut live = std::pin::pin!(live);
         use futures::StreamExt;
-        while let Some(item) = live.next().await {
-            match item {
-                Ok(update) => {
-                    let payload = serde_json::json!({
-                        "event": update.event,
-                        "seq": update.seq,
-                        "sampled_at": update.sampled_at,
-                        "overview": update.overview,
-                    });
-                    yield Ok(Event::default().event("change").data(payload.to_string()));
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                item = live.next() => match item {
+                    Some(Ok(update)) => {
+                        let payload = serde_json::json!({
+                            "event": update.event,
+                            "context": context,
+                            "seq": update.seq,
+                            "sampled_at": update.sampled_at,
+                            "overview": update.overview,
+                        });
+                        yield Ok(Event::default().event("change").data(payload.to_string()));
+                    }
+                    // A lagged receiver just missed frames; the next one carries the
+                    // full overview, so skipping is safe.
+                    Some(Err(_)) => continue,
+                    None => break,
                 }
-                // A lagged receiver just missed frames; the next one carries the
-                // full overview, so skipping is safe.
-                Err(_) => continue,
             }
         }
     };
@@ -637,26 +763,38 @@ async fn call_serve_file(
     }
 }
 
-fn resolve_namespace(state: &AppState, requested: Option<String>) -> Result<String, Error> {
+/// Missing, empty, or `all` means every namespace. A name is checked, then used.
+fn optional_namespace(requested: Option<String>) -> Result<Option<String>, Error> {
     match requested {
-        Some(ns) if !ns.is_empty() => {
+        Some(ns) if !ns.is_empty() && ns != "all" => {
             validate_namespace(&ns)?;
-            Ok(ns)
+            Ok(Some(ns))
         }
-        _ => {
-            let default = state.cluster_state.cluster().default_namespace();
-            if default.is_empty() {
-                Ok("default".to_string())
-            } else {
-                Ok(default.to_string())
-            }
-        }
+        _ => Ok(None),
     }
+}
+
+/// Kept for the registry's error shaping, exercised in tests.
+#[allow(dead_code)]
+fn describe_error(e: &Error) -> String {
+    registry::short_error(e)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_namespace_means_all() {
+        assert_eq!(optional_namespace(None).unwrap(), None);
+        assert_eq!(optional_namespace(Some(String::new())).unwrap(), None);
+        assert_eq!(optional_namespace(Some("all".into())).unwrap(), None);
+        assert_eq!(
+            optional_namespace(Some("kube-system".into())).unwrap().as_deref(),
+            Some("kube-system")
+        );
+        assert!(optional_namespace(Some("Not Valid".into())).is_err());
+    }
 
     #[test]
     fn percent_decoding() {
@@ -691,5 +829,39 @@ mod tests {
         let f = ApiFailure::from(Error::MetricsUnavailable("x".into()));
         // Metrics absence is a normal 200 state, not an error page.
         assert_eq!(f.0, StatusCode::OK);
+    }
+
+    #[test]
+    fn cluster_list_shape_matches_contract() {
+        let payload = ClusterList {
+            current: "alpha".into(),
+            clusters: vec![ClusterEntry {
+                name: "alpha".into(),
+                reachable: true,
+                healthy: true,
+                nodes: 2,
+                nodes_ready: 2,
+                pods: 19,
+                pods_running: 19,
+                error: None,
+            }],
+        };
+        let v: serde_json::Value = serde_json::to_value(&payload).unwrap();
+        assert_eq!(v["current"], "alpha");
+        let row = &v["clusters"][0];
+        // camelCase names are part of the contract.
+        for key in [
+            "name",
+            "reachable",
+            "healthy",
+            "nodes",
+            "nodesReady",
+            "pods",
+            "podsRunning",
+            "error",
+        ] {
+            assert!(row.get(key).is_some(), "missing {key}");
+        }
+        assert!(row["error"].is_null());
     }
 }

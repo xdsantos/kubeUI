@@ -21,6 +21,12 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// How long to wait before re-checking a cluster that has no Metrics Server.
 pub const METRICS_API_RETRY: Duration = Duration::from_secs(300);
 
+/// First backoff for a cluster that cannot be reached, then doubling.
+pub const DOWN_BACKOFF_MIN: Duration = Duration::from_secs(5);
+
+/// Cap on the down-cluster backoff.
+pub const DOWN_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
 /// Snapshot plus the data the other endpoints reuse, so `/api/pods` and
 /// `/api/metrics` do not re-list on every request.
 #[derive(Debug, Clone)]
@@ -41,6 +47,11 @@ pub struct ClusterState {
     /// When to probe `metrics.k8s.io` again. Absent means "not installed, do not
     /// retry until this instant"; `None` inside means "check on the next pass".
     metrics_api_retry_at: Arc<RwLock<Option<Option<tokio::time::Instant>>>>,
+    /// Backoff for a cluster that is down, so one dead context does not log a
+    /// connection error every few seconds. `None` means "healthy, poll normally".
+    down_until: Arc<RwLock<Option<tokio::time::Instant>>>,
+    /// Consecutive failed passes, used to grow the backoff.
+    failures: Arc<RwLock<u32>>,
 }
 
 impl ClusterState {
@@ -52,7 +63,33 @@ impl ClusterState {
             events,
             cluster_version: Arc::new(RwLock::new(None)),
             metrics_api_retry_at: Arc::new(RwLock::new(None)),
+            down_until: Arc::new(RwLock::new(None)),
+            failures: Arc::new(RwLock::new(0)),
         }
+    }
+
+    /// Is this cluster in a backoff window after a failed pass?
+    pub async fn is_backing_off(&self) -> bool {
+        let guard = self.down_until.read().await;
+        guard.is_some_and(|at| tokio::time::Instant::now() < at)
+    }
+
+    /// Record a failed pass and back off. Repeated failures wait longer, up to a
+    /// cap, so a cluster that is switched off costs almost nothing.
+    async fn note_failure(&self) {
+        let mut failures = self.failures.write().await;
+        *failures = failures.saturating_add(1);
+        let delay = DOWN_BACKOFF_MIN
+            .checked_mul(1u32 << (*failures).min(5).saturating_sub(1))
+            .unwrap_or(DOWN_BACKOFF_MAX)
+            .min(DOWN_BACKOFF_MAX);
+        let mut guard = self.down_until.write().await;
+        *guard = Some(tokio::time::Instant::now() + delay);
+    }
+
+    async fn note_success(&self) {
+        *self.failures.write().await = 0;
+        *self.down_until.write().await = None;
     }
 
     /// Should this pass ask `metrics.k8s.io`? True until it answers once, then
@@ -88,6 +125,11 @@ impl ClusterState {
         &self.cluster
     }
 
+    /// The kubeconfig context this state polls.
+    pub fn context(&self) -> &str {
+        self.cluster.context()
+    }
+
     /// Latest snapshot, or `None` before the first pass finishes.
     pub async fn snapshot(&self) -> Option<Snapshot> {
         self.snapshot.read().await.clone()
@@ -98,8 +140,20 @@ impl ClusterState {
     }
 
     /// Run one collection pass and publish the result.
+    ///
+    /// A failed pass backs off instead of retrying immediately, so a dead cluster
+    /// costs one connection attempt per window rather than one per tick.
     pub async fn refresh(&self) -> crate::Result<Snapshot> {
-        let snapshot = self.collect().await?;
+        let snapshot = match self.collect().await {
+            Ok(snapshot) => {
+                self.note_success().await;
+                snapshot
+            }
+            Err(e) => {
+                self.note_failure().await;
+                return Err(e);
+            }
+        };
         {
             let mut guard = self.snapshot.write().await;
             *guard = Some(snapshot.clone());
@@ -148,7 +202,18 @@ impl ClusterState {
         );
 
         let namespaces = namespaces?;
-        let nodes = nodes?;
+        // Nodes are the one read a normal AWS user often cannot do. A 403 there is
+        // not "the cluster is down": namespaces, pods, and workloads still answer.
+        // Anything else about nodes is also tolerated the same way, so the UI keeps
+        // working and shows a one-line warning instead of an empty page.
+        let (nodes, node_warning) = match nodes {
+            Ok(nodes) => (nodes, None),
+            Err(e) => {
+                let warning = node_read_warning(&e);
+                tracing::debug!(context = cluster.context(), %warning, "nodes not readable, continuing without them");
+                (Vec::new(), Some(warning))
+            }
+        };
         let pods = pods?;
         let deployments = deployments?;
         let statefulsets = statefulsets?;
@@ -241,6 +306,7 @@ impl ClusterState {
             cronjobs: &cronjobs,
             events: &events,
             metrics: metrics_status,
+            warning: node_warning.clone(),
             now,
         });
 
@@ -279,9 +345,39 @@ impl ClusterState {
     }
 }
 
+/// One line explaining why nodes are missing, keeping the Kubernetes message.
+///
+/// The server's own text is the useful part (`nodes is forbidden: User "..." cannot
+/// list resource "nodes"...`), so it is kept and only trimmed to a single line.
+pub fn node_read_warning(e: &crate::Error) -> String {
+    let (text, prefix) = match e {
+        crate::Error::Forbidden(m) => (m.clone(), Some("forbidden")),
+        crate::Error::NotFound(m) => (m.clone(), Some("not found")),
+        other => (other.to_string(), None),
+    };
+    let one_line = text
+        .split(['\n', '\r'])
+        .next()
+        .unwrap_or(&text)
+        .trim()
+        .to_string();
+    // The server message usually starts with the reason already ("nodes is
+    // forbidden: ..."), so only add the kind when it is missing.
+    let one_line = match prefix {
+        Some(kind) if !one_line.to_ascii_lowercase().starts_with(kind) => {
+            format!("{kind}: {one_line}")
+        }
+        _ => one_line,
+    };
+    if one_line.len() > 300 {
+        format!("{}...", &one_line[..300])
+    } else {
+        one_line
+    }
+}
+
 /// Convenience for the server: pod usage lookup for a single pod.
-pub fn usage_for(report: &MetricsReport, namespace: &str, name: &str) -> Option<(u64, u64)> {
-    report
+pub fn usage_for(report: &MetricsReport, namespace: &str, name: &str) -> Option<(u64, u64)> {    report
         .pods
         .iter()
         .find(|p| p.namespace == namespace && p.name == name)
@@ -315,5 +411,32 @@ mod tests {
         };
         assert_eq!(usage_for(&report, "default", "api-1"), Some((12, 2048)));
         assert_eq!(usage_for(&report, "other", "api-1"), None);
+    }
+
+    #[test]
+    fn node_warning_keeps_the_kubernetes_message() {
+        // This is the text an AWS user sees when their role cannot list nodes.
+        let e = crate::Error::Forbidden(
+            "nodes is forbidden: User \"arn:aws:iam::123:user/dev\" cannot list resource \"nodes\" in API group \"\" at the cluster scope".into(),
+        );
+        let warning = node_read_warning(&e);
+        assert!(warning.starts_with("forbidden: nodes is forbidden"), "{warning}");
+        assert!(warning.contains("cannot list resource \"nodes\""), "{warning}");
+        assert!(!warning.contains('\n'), "must be one line: {warning}");
+    }
+
+    #[test]
+    fn node_warning_is_one_line_and_bounded() {
+        let long = format!("{}\nsecond line", "x".repeat(500));
+        let warning = node_read_warning(&crate::Error::Kubeconfig(long));
+        assert!(!warning.contains("second line"), "{warning}");
+        assert!(warning.len() <= 303, "len {}", warning.len());
+        assert!(warning.ends_with("..."));
+    }
+
+    #[test]
+    fn node_warning_accepts_other_errors() {
+        let warning = node_read_warning(&crate::Error::MetricsUnavailable("boom".into()));
+        assert!(!warning.is_empty());
     }
 }

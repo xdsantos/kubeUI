@@ -98,9 +98,26 @@ export type Metrics = {
   message: string;
 };
 
+export type ClusterRow = {
+  name: string;
+  reachable: boolean;
+  healthy: boolean;
+  nodes: number;
+  nodesReady: number;
+  pods: number;
+  podsRunning: number;
+  error: string;
+};
+
+export type ClustersReport = {
+  current: string;
+  clusters: ClusterRow[];
+  source: "live" | "fallback" | "mock";
+};
+
 export type Route =
-  | { screen: "overview" }
-  | { screen: "workloads" }
-  | { screen: "pods" }
-  | { screen: "pod"; namespace: string; name: string }
-  | { screen: "metrics" };
+  | { cluster: string; screen: "overview" }
+  | { cluster: string; screen: "workloads" }
+  | { cluster: string; screen: "pods" }
+  | { cluster: string; screen: "pod"; namespace: string; name: string }
+  | { cluster: string; screen: "metrics" };

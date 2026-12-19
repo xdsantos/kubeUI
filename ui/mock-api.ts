@@ -9,6 +9,7 @@ const MOCK_TOKEN = "mock-ui-token";
 const namespaces = [
   { name: "mock-apps" },
   { name: "mock-system" },
+  ...Array.from({ length: 40 }, (_, i) => ({ name: `mock-ns-${String(i + 1).padStart(2, "0")}` })),
 ];
 
 const pods = [
@@ -34,7 +35,7 @@ function pod(
 }
 
 function filterNs<T extends { namespace?: string }>(rows: T[], ns: string | null): T[] {
-  if (!ns) return rows;
+  if (!ns || ns === "all") return rows;
   return rows.filter((row) => row.namespace === ns);
 }
 
@@ -43,18 +44,76 @@ function query(url: URL, key: string): string | null {
   return value && value.length > 0 ? value : null;
 }
 
+function mockClusterCount(): number {
+  return process.env.KUBEUI_MOCK_CLUSTERS === "1" ? 1 : 2;
+}
+
+function mockContext(url: URL): string {
+  return query(url, "context") || "mock-context";
+}
+
+function unreachableMock(context: string): boolean {
+  return mockClusterCount() > 1 && context === "mock-lab";
+}
+
+function mockNodesForbidden(): boolean {
+  return process.env.KUBEUI_MOCK_NODES_FORBIDDEN === "1";
+}
+
 export function mockPayload(method: string, rawUrl: string): { status: number; body: Json; sse?: boolean; text?: string } | null {
   if (method !== "GET") return { status: 405, body: { error: "read-only mock" } };
   const url = new URL(rawUrl, "http://127.0.0.1");
   const path = url.pathname;
   const ns = query(url, "namespace");
+  const context = mockContext(url);
+  const oneCluster = mockClusterCount() === 1;
 
   if (path === "/api/health") return { status: 200, body: { ok: true, mock: true } };
   if (path === "/api/session") {
     return { status: 200, body: { token: MOCK_TOKEN, context: "mock-context", namespace: "mock-apps", mock: true } };
   }
   if (path === "/api/contexts") {
-    return { status: 200, body: { current: "mock-context", contexts: ["mock-context"] } };
+    return {
+      status: 200,
+      body: { current: "mock-context", contexts: oneCluster ? ["mock-context"] : ["mock-context", "mock-lab"] },
+    };
+  }
+  if (path === "/api/clusters") {
+    const clusters = [
+      {
+        name: "mock-context",
+        reachable: !mockNodesForbidden(),
+        healthy: !mockNodesForbidden(),
+        nodes: mockNodesForbidden() ? 0 : 2,
+        nodesReady: mockNodesForbidden() ? 0 : 2,
+        pods: 5,
+        podsRunning: 4,
+        error: mockNodesForbidden() ? "forbidden: cannot list nodes" : "",
+      },
+    ];
+    if (!oneCluster) {
+      clusters.push({
+        name: "mock-lab",
+        reachable: false,
+        healthy: false,
+        nodes: 0,
+        nodesReady: 0,
+        pods: 0,
+        podsRunning: 0,
+        error: "Vite mock: unreachable. Not a live cluster.",
+      });
+    }
+    return {
+      status: 200,
+      body: {
+        mock: true,
+        current: "mock-context",
+        clusters,
+      },
+    };
+  }
+  if (unreachableMock(context) && path !== "/api/stream") {
+    return { status: 502, body: { error: "unreachable", detail: "Vite mock: unreachable. Not a live cluster." } };
   }
   if (path === "/api/namespaces") return { status: 200, body: namespaces };
   if (path === "/api/overview") {
@@ -63,11 +122,13 @@ export function mockPayload(method: string, rawUrl: string): { status: number; b
       status: 200,
       body: {
         mock: true,
-        context: "mock-context",
-        nodes: [
-          { name: "mock-node-a", ready: true, cpu: "210m", memory: "1.1Gi" },
-          { name: "mock-node-b", ready: true, cpu: "180m", memory: "0.9Gi" },
-        ],
+        context,
+        nodes: mockNodesForbidden()
+          ? []
+          : [
+              { name: "mock-node-a", ready: true, cpu: "210m", memory: "1.1Gi" },
+              { name: "mock-node-b", ready: true, cpu: "180m", memory: "0.9Gi" },
+            ],
         namespaceCount: namespaces.length,
         pods: {
           total: visible.length,
@@ -87,7 +148,7 @@ export function mockPayload(method: string, rawUrl: string): { status: number; b
       { kind: "Deployment", name: "mock-web", namespace: "mock-apps", ready: "2/2", upToDate: 2, available: 2, age: "12m" },
       { kind: "Deployment", name: "mock-api", namespace: "mock-apps", ready: "0/1", upToDate: 1, available: 0, age: "3m" },
       { kind: "DaemonSet", name: "mock-agent", namespace: "mock-system", ready: "2/2", upToDate: 2, available: 2, age: "2h" },
-    ].filter((row) => !ns || row.namespace === ns);
+    ].filter((row) => !ns || ns === "all" || row.namespace === ns);
     return {
       status: 200,
       body: {
