@@ -12,7 +12,7 @@ npm run dev
 
 Open `http://127.0.0.1:5173/`.
 
-Windows Application Control on this machine blocks unsigned native Rollup/Rolldown `.node` files, so the UI uses Vite 7 with the Rollup WASM build.
+The UI uses Vite 7 with the Rollup WASM build.
 
 The dev server talks to the live API when `GET /api/health` answers. It looks for:
 

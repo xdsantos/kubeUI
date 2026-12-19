@@ -1,8 +1,8 @@
 //! Live usage numbers.
 //!
-//! Order of preference, per `CONTRACT.md`:
+//! Order of preference:
 //! 1. `metrics.k8s.io` (Metrics Server) when it exists.
-//! 2. `nodes/proxy/stats/summary` on each kubelet (this cluster).
+//! 2. `nodes/proxy/stats/summary` on each kubelet.
 //! 3. Nothing: report `available: false` and say why.
 //!
 //! Milestone 1 keeps no history; every call returns the current moment.

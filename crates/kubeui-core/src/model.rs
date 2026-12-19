@@ -1,5 +1,5 @@
-//! JSON shapes returned by the HTTP API. Field names are part of `CONTRACT.md`;
-//! the UI binds to them, so do not rename without updating the contract.
+//! JSON shapes returned by the HTTP API. The UI binds to these field names,
+//! so do not rename them without updating the UI.
 
 use serde::{Deserialize, Serialize};
 

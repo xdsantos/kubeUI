@@ -31,4 +31,4 @@ npm run build
 - `ui` — SolidJS + Vite, Omarchy shell style
 - `src-tauri` — thin desktop window
 
-See `CONTRACT.md` for the API and ownership split.
+The local API is read-only and listens on loopback only.
