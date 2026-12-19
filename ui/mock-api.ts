@@ -35,7 +35,7 @@ function pod(
 }
 
 function filterNs<T extends { namespace?: string }>(rows: T[], ns: string | null): T[] {
-  if (!ns) return rows;
+  if (!ns || ns === "all") return rows;
   return rows.filter((row) => row.namespace === ns);
 }
 
@@ -148,7 +148,7 @@ export function mockPayload(method: string, rawUrl: string): { status: number; b
       { kind: "Deployment", name: "mock-web", namespace: "mock-apps", ready: "2/2", upToDate: 2, available: 2, age: "12m" },
       { kind: "Deployment", name: "mock-api", namespace: "mock-apps", ready: "0/1", upToDate: 1, available: 0, age: "3m" },
       { kind: "DaemonSet", name: "mock-agent", namespace: "mock-system", ready: "2/2", upToDate: 2, available: 2, age: "2h" },
-    ].filter((row) => !ns || row.namespace === ns);
+    ].filter((row) => !ns || ns === "all" || row.namespace === ns);
     return {
       status: 200,
       body: {

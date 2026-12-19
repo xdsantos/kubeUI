@@ -140,12 +140,12 @@ export default function App() {
 
   const visiblePods = createMemo(() => {
     const q = filter().trim().toLowerCase();
-    return pods().filter((pod) => !q || `${pod.name} ${pod.namespace} ${pod.node} ${pod.phase}`.toLowerCase().includes(q));
+    return pods().filter((pod) => !q || `${pod.name} ${pod.namespace} ${pod.node} ${pod.phase} ${pod.ready} ${pod.restarts}`.toLowerCase().includes(q));
   });
 
   const visibleWorkloads = createMemo(() => {
     const q = filter().trim().toLowerCase();
-    return workloads().filter((row) => !q || `${row.kind} ${row.name} ${row.namespace}`.toLowerCase().includes(q));
+    return workloads().filter((row) => !q || `${row.kind} ${row.name} ${row.namespace} ${row.ready}`.toLowerCase().includes(q));
   });
 
   const clusterRows = createMemo(() => clusters()?.clusters ?? []);
@@ -184,12 +184,17 @@ export default function App() {
     setNodesWarning("");
   };
 
+  let refreshSeq = 0;
+
   async function refresh() {
+    const seq = ++refreshSeq;
     setError("");
     try {
       const session = await loadSession();
+      if (seq !== refreshSeq) return;
       setMode(apiMode());
       const report = await fetchClusters();
+      if (seq !== refreshSeq) return;
       setClusters(report);
       const current = route();
       const selected = current.cluster || report.current || session.context;
@@ -224,6 +229,7 @@ export default function App() {
         setNsLocked(true);
       }
       const nextNamespaces = await fetchNamespaces();
+      if (seq !== refreshSeq) return;
       setNamespaces(nextNamespaces);
       const ns = namespace();
       if (ns && !nextNamespaces.some((item) => item.name === ns)) {
@@ -233,8 +239,11 @@ export default function App() {
       }
       if (current.screen === "overview") {
         try {
-          setOverview(await fetchOverview());
+          const nextOverview = await fetchOverview();
+          if (seq !== refreshSeq) return;
+          setOverview(nextOverview);
         } catch (err) {
+          if (seq !== refreshSeq) return;
           const message = err instanceof Error ? err.message : "overview failed";
           if (!isNodesPermissionError(message)) throw err;
           const currentOverview = overview();
@@ -246,23 +255,35 @@ export default function App() {
           });
           showNodesWarning(selected, message);
         }
-        setEvents(await fetchEvents(namespace()));
+        const nextEvents = await fetchEvents(ns);
+        if (seq !== refreshSeq) return;
+        setEvents(nextEvents);
       } else if (current.screen === "workloads") {
-        setWorkloads(await fetchWorkloads(namespace()));
+        const rows = await fetchWorkloads(ns);
+        if (seq !== refreshSeq) return;
+        setWorkloads(rows);
       } else if (current.screen === "pods") {
-        setPods(await fetchPods(namespace()));
+        const rows = await fetchPods(ns);
+        if (seq !== refreshSeq) return;
+        setPods(rows);
       } else if (current.screen === "pod") {
         const pod = await fetchPod(current.namespace, current.name);
+        if (seq !== refreshSeq) return;
         setDetail(pod);
         if (!container() && pod.containers[0]) setContainer(pod.containers[0].name);
         if (!follow() || previous()) setLogs(await fetchLogs(current.namespace, current.name, container(), previous()));
         else if (!logs()) setLogs(await fetchLogs(current.namespace, current.name, container() || pod.containers[0]?.name || "", false));
       } else if (current.screen === "metrics") {
-        setMetrics(await fetchMetrics());
+        const nextMetrics = await fetchMetrics();
+        if (seq !== refreshSeq) return;
+        setMetrics(nextMetrics);
       }
+      if (seq !== refreshSeq) return;
       setMode(apiMode());
     } catch (err) {
+      if (seq !== refreshSeq) return;
       setMode(await ping());
+      if (seq !== refreshSeq) return;
       setError(err instanceof Error ? err.message : "request failed");
     }
   }
@@ -456,16 +477,23 @@ export default function App() {
           <Show when={route().screen === "workloads"}>
             <div class="toolbar">
               <input id="filter" value={filter()} placeholder="filter /" onInput={(e) => setFilter(e.currentTarget.value)} />
+              <span class="muted">{visibleWorkloads().length}{filter().trim() ? ` of ${workloads().length}` : ""}</span>
             </div>
-            <WorkloadTable rows={visibleWorkloads()} cursor={cursor()} />
+            <WorkloadTable
+              rows={visibleWorkloads()}
+              cursor={cursor()}
+              empty={filter().trim() ? "no matching workloads" : workloads().length === 0 ? "no workloads" : "waiting for workloads"}
+            />
           </Show>
           <Show when={route().screen === "pods"}>
             <div class="toolbar">
               <input id="filter" value={filter()} placeholder="filter /" onInput={(e) => setFilter(e.currentTarget.value)} />
+              <span class="muted">{visiblePods().length}{filter().trim() ? ` of ${pods().length}` : ""}</span>
             </div>
             <PodTable
               rows={visiblePods()}
               cursor={cursor()}
+              empty={filter().trim() ? "no matching pods" : "no pods"}
               onOpen={(pod) => go({ cluster: route().cluster, screen: "pod", namespace: pod.namespace, name: pod.name })}
             />
           </Show>
@@ -635,7 +663,7 @@ function OverviewView(props: { overview: Overview | null; events: EventInfo[] })
   );
 }
 
-function WorkloadTable(props: { rows: Workload[]; cursor: number }) {
+function WorkloadTable(props: { rows: Workload[]; cursor: number; empty: string }) {
   return (
     <section class="panel">
       <h2>workloads</h2>
@@ -644,7 +672,7 @@ function WorkloadTable(props: { rows: Workload[]; cursor: number }) {
           <tr><th>kind</th><th>name</th><th>ns</th><th>ready</th><th>up-to-date</th><th>available</th><th>age</th></tr>
         </thead>
         <tbody>
-          <For each={props.rows} fallback={<tr><td colspan="7" class="empty">waiting for workloads</td></tr>}>
+          <For each={props.rows} fallback={<tr><td colspan="7" class="empty">{props.empty}</td></tr>}>
             {(row, index) => (
               <tr class={index() === props.cursor ? "cursor selected" : ""}>
                 <td>{row.kind}</td>
@@ -663,7 +691,7 @@ function WorkloadTable(props: { rows: Workload[]; cursor: number }) {
   );
 }
 
-function PodTable(props: { rows: Pod[]; cursor: number; onOpen: (pod: Pod) => void }) {
+function PodTable(props: { rows: Pod[]; cursor: number; empty: string; onOpen: (pod: Pod) => void }) {
   return (
     <section class="panel">
       <h2>pods</h2>
@@ -672,7 +700,7 @@ function PodTable(props: { rows: Pod[]; cursor: number; onOpen: (pod: Pod) => vo
           <tr><th>name</th><th>ns</th><th>status</th><th>ready</th><th>restarts</th><th>age</th><th>node</th><th>cpu</th><th>mem</th></tr>
         </thead>
         <tbody>
-          <For each={props.rows} fallback={<tr><td colspan="9" class="empty">no pods</td></tr>}>
+          <For each={props.rows} fallback={<tr><td colspan="9" class="empty">{props.empty}</td></tr>}>
             {(pod, index) => (
               <tr class={index() === props.cursor ? "cursor selected" : ""} onClick={() => props.onOpen(pod)}>
                 <td>{pod.name}</td>

@@ -289,10 +289,9 @@ export function watchStream(onTick: () => void): () => void {
         const { done, value } = await reader.read();
         if (done) break;
         buf += decoder.decode(value, { stream: true });
-        if (buf.includes("\n\n") || buf.includes("\n")) {
-          buf = "";
-          onTick();
-        }
+        const parts = buf.split(/\r?\n/);
+        buf = parts.pop() ?? "";
+        if (parts.some((line) => line.startsWith("data:"))) onTick();
       }
     } catch {
       // stream is optional

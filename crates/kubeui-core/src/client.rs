@@ -11,8 +11,34 @@ use k8s_openapi::api::core::v1::{Event, Namespace, Node, Pod};
 use kube::api::{Api, ListParams};
 use kube::config::{KubeConfigOptions, Kubeconfig};
 use kube::{Client, Config};
+use serde::de::DeserializeOwned;
 
 use crate::error::{Error, Result};
+
+/// Page size for list calls. A busy namespace can hold more objects than one
+/// Kubernetes response should carry, so every list follows the continue token.
+const LIST_PAGE: u32 = 500;
+
+async fn list_pages<K>(api: &Api<K>, base: ListParams) -> Result<Vec<K>>
+where
+    K: Clone + DeserializeOwned + std::fmt::Debug,
+{
+    let mut items = Vec::new();
+    let mut continue_token: Option<String> = None;
+    loop {
+        let mut lp = base.clone().limit(LIST_PAGE);
+        if let Some(token) = continue_token.as_deref() {
+            lp = lp.continue_token(token);
+        }
+        let page = api.list(&lp).await?;
+        items.extend(page.items);
+        continue_token = page.metadata.continue_.filter(|token| !token.is_empty());
+        if continue_token.is_none() {
+            break;
+        }
+    }
+    Ok(items)
+}
 
 /// A live connection plus the identity of the context behind it.
 #[derive(Clone)]
@@ -95,12 +121,12 @@ impl Cluster {
 
     pub async fn namespaces(&self) -> Result<Vec<Namespace>> {
         let api: Api<Namespace> = Api::all(self.client.clone());
-        Ok(api.list(&ListParams::default()).await?.items)
+        list_pages(&api, ListParams::default()).await
     }
 
     pub async fn nodes(&self) -> Result<Vec<Node>> {
         let api: Api<Node> = Api::all(self.client.clone());
-        Ok(api.list(&ListParams::default()).await?.items)
+        list_pages(&api, ListParams::default()).await
     }
 
     /// Pods in one namespace, or all namespaces when `namespace` is `None`.
@@ -109,7 +135,7 @@ impl Cluster {
             Some(ns) => Api::namespaced(self.client.clone(), ns),
             None => Api::all(self.client.clone()),
         };
-        Ok(api.list(&ListParams::default()).await?.items)
+        list_pages(&api, ListParams::default()).await
     }
 
     pub async fn pod(&self, namespace: &str, name: &str) -> Result<Pod> {
@@ -122,7 +148,7 @@ impl Cluster {
             Some(ns) => Api::namespaced(self.client.clone(), ns),
             None => Api::all(self.client.clone()),
         };
-        Ok(api.list(&ListParams::default()).await?.items)
+        list_pages(&api, ListParams::default()).await
     }
 
     pub async fn statefulsets(&self, namespace: Option<&str>) -> Result<Vec<StatefulSet>> {
@@ -130,7 +156,7 @@ impl Cluster {
             Some(ns) => Api::namespaced(self.client.clone(), ns),
             None => Api::all(self.client.clone()),
         };
-        Ok(api.list(&ListParams::default()).await?.items)
+        list_pages(&api, ListParams::default()).await
     }
 
     pub async fn daemonsets(&self, namespace: Option<&str>) -> Result<Vec<DaemonSet>> {
@@ -138,7 +164,7 @@ impl Cluster {
             Some(ns) => Api::namespaced(self.client.clone(), ns),
             None => Api::all(self.client.clone()),
         };
-        Ok(api.list(&ListParams::default()).await?.items)
+        list_pages(&api, ListParams::default()).await
     }
 
     pub async fn jobs(&self, namespace: Option<&str>) -> Result<Vec<Job>> {
@@ -146,7 +172,7 @@ impl Cluster {
             Some(ns) => Api::namespaced(self.client.clone(), ns),
             None => Api::all(self.client.clone()),
         };
-        Ok(api.list(&ListParams::default()).await?.items)
+        list_pages(&api, ListParams::default()).await
     }
 
     pub async fn cronjobs(&self, namespace: Option<&str>) -> Result<Vec<CronJob>> {
@@ -154,7 +180,7 @@ impl Cluster {
             Some(ns) => Api::namespaced(self.client.clone(), ns),
             None => Api::all(self.client.clone()),
         };
-        Ok(api.list(&ListParams::default()).await?.items)
+        list_pages(&api, ListParams::default()).await
     }
 
     /// Events, newest first. `namespace` `None` means all namespaces.
@@ -164,7 +190,7 @@ impl Cluster {
             None => Api::all(self.client.clone()),
         };
         // The server sorts nothing reliably; sort locally by last seen.
-        let mut items = api.list(&ListParams::default()).await?.items;
+        let mut items = list_pages(&api, ListParams::default()).await?;
         items.sort_by_key(|e| {
             let last = event_timestamp(e);
             std::cmp::Reverse(last)
@@ -176,10 +202,8 @@ impl Cluster {
     pub async fn events_for(&self, namespace: &str, kind: &str, name: &str) -> Result<Vec<Event>> {
         let api: Api<Event> = Api::namespaced(self.client.clone(), namespace);
         let lp = ListParams::default().fields(&format!("involvedObject.name={name}"));
-        let mut items: Vec<Event> = api
-            .list(&lp)
+        let mut items: Vec<Event> = list_pages(&api, lp)
             .await?
-            .items
             .into_iter()
             .filter(|e| {
                 e.involved_object
