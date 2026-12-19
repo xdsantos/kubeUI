@@ -36,4 +36,4 @@ Then start the Cluster server. It should serve `ui/dist` at `http://127.0.0.1:<p
 
 ## Keys
 
-`1` overview, `2` workloads, `3` pods, `5` metrics, `j`/`k` move, Enter opens a pod, `n` namespace, `/` filter, `r` refresh, `?` help.
+`1` overview, `2` workloads, `3` pods, `5` metrics, `j`/`k` move, Enter opens a pod, `n` namespace, `/` filter, `r` refresh, `?` help. The sidebar lists each kubeconfig cluster as a group with those four screens. Routes look like `#/c/<context>/overview`. Screens pass `?context=` on API calls. Mock mode shows two clusters by default. Set `KUBEUI_MOCK_CLUSTERS=1` to show one mock cluster.

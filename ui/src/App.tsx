@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
   apiMode,
+  fetchClusters,
   fetchEvents,
   fetchLogs,
   fetchMetrics,
@@ -10,12 +11,16 @@ import {
   fetchPods,
   fetchWorkloads,
   followLogs,
+  getSelectedContext,
   loadSession,
   ping,
+  setSelectedContext,
   watchStream,
 } from "./api.ts";
-import { parseRoute, routeHash } from "./route.ts";
+import { parseRoute, routeHash, withCluster } from "./route.ts";
 import type {
+  ClusterRow,
+  ClustersReport,
   EventInfo,
   Metrics,
   Namespace,
@@ -27,7 +32,7 @@ import type {
   Workload,
 } from "./types.ts";
 
-const SCREENS: Array<{ id: Route["screen"]; label: string; key: string }> = [
+const SCREENS: Array<{ id: Exclude<Route["screen"], "pod">; label: string; key: string }> = [
   { id: "overview", label: "overview", key: "1" },
   { id: "workloads", label: "workloads", key: "2" },
   { id: "pods", label: "pods", key: "3" },
@@ -42,6 +47,10 @@ function phaseClass(phase: string): string {
   return "";
 }
 
+function clusterOf(route: Route, fallback: string): string {
+  return route.cluster || fallback;
+}
+
 export default function App() {
   const [route, setRoute] = createSignal<Route>(parseRoute(location.hash));
   const storedNs = sessionStorage.getItem("kubeui.ns");
@@ -49,7 +58,9 @@ export default function App() {
   const [nsLocked, setNsLocked] = createSignal(storedNs !== null);
   const [namespaces, setNamespaces] = createSignal<Namespace[]>([]);
   const [mode, setMode] = createSignal<SourceMode>("down");
-  const [context, setContext] = createSignal("");
+  const [context, setContext] = createSignal(getSelectedContext());
+  const [clusters, setClusters] = createSignal<ClustersReport | null>(null);
+  const [expanded, setExpanded] = createSignal<Record<string, boolean>>({});
   const [error, setError] = createSignal("");
   const [filter, setFilter] = createSignal("");
   const [cursor, setCursor] = createSignal(0);
@@ -67,9 +78,15 @@ export default function App() {
   const [follow, setFollow] = createSignal(true);
 
   const go = (next: Route) => {
-    setRoute(next);
+    const cluster = clusterOf(next, context() || clusters()?.current || "");
+    const resolved = cluster ? withCluster(next, cluster) : next;
+    if (resolved.cluster) {
+      setSelectedContext(resolved.cluster);
+      setContext(resolved.cluster);
+    }
+    setRoute(resolved);
     setCursor(0);
-    location.hash = routeHash(next);
+    location.hash = routeHash(resolved);
   };
 
   const visiblePods = createMemo(() => {
@@ -82,25 +99,64 @@ export default function App() {
     return workloads().filter((row) => !q || `${row.kind} ${row.name} ${row.namespace}`.toLowerCase().includes(q));
   });
 
+  const clusterRows = createMemo(() => clusters()?.clusters ?? []);
+
+  const isExpanded = (name: string) => {
+    const map = expanded();
+    if (name in map) return map[name];
+    return name === (route().cluster || clusters()?.current);
+  };
+
+  const toggleCluster = (name: string) => {
+    setExpanded((map) => ({ ...map, [name]: !isExpanded(name) }));
+  };
+
+  const openScreen = (cluster: string, screen: Exclude<Route["screen"], "pod">) => {
+    setExpanded((map) => ({ ...map, [cluster]: true }));
+    go({ cluster, screen });
+  };
+
   async function refresh() {
     setError("");
     try {
       const session = await loadSession();
       setMode(apiMode());
-      setContext(session.context);
+      const report = await fetchClusters();
+      setClusters(report);
+      const current = route();
+      const selected = current.cluster || report.current || session.context;
+      if (!current.cluster && selected) {
+        go(withCluster(current, selected));
+        return;
+      }
+      if (selected) {
+        setSelectedContext(selected);
+        setContext(selected);
+      }
+      const row = report.clusters.find((item) => item.name === selected);
+      if (row && !row.reachable) {
+        setOverview(null);
+        setWorkloads([]);
+        setPods([]);
+        setEvents([]);
+        setDetail(null);
+        setMetrics(null);
+        setError(row.error || `${selected} is unreachable`);
+        setMode(apiMode());
+        return;
+      }
       if (!nsLocked() && session.namespace) {
         setNamespace(session.namespace);
         setNsLocked(true);
       }
       const nextNamespaces = await fetchNamespaces();
       setNamespaces(nextNamespaces);
-      const selected = namespace();
-      if (selected && !nextNamespaces.some((item) => item.name === selected)) {
+      const ns = namespace();
+      if (ns && !nextNamespaces.some((item) => item.name === ns)) {
         setNamespace("");
         setNsLocked(false);
         sessionStorage.removeItem("kubeui.ns");
       }
-      const current = route();
       if (current.screen === "overview") {
         setOverview(await fetchOverview());
         setEvents(await fetchEvents(namespace()));
@@ -128,15 +184,11 @@ export default function App() {
     const onHash = () => setRoute(parseRoute(location.hash));
     window.addEventListener("hashchange", onHash);
     void refresh();
-    const stopStream = watchStream(() => {
-      void refresh();
-    });
     const poll = window.setInterval(() => {
       void refresh();
     }, 8000);
     onCleanup(() => {
       window.removeEventListener("hashchange", onHash);
-      stopStream();
       window.clearInterval(poll);
     });
   });
@@ -145,6 +197,14 @@ export default function App() {
     route();
     namespace();
     void refresh();
+  });
+
+  createEffect(() => {
+    context();
+    const stopStream = watchStream(() => {
+      void refresh();
+    });
+    onCleanup(() => stopStream());
   });
 
   createEffect(() => {
@@ -184,7 +244,7 @@ export default function App() {
       if (event.key === "Escape") {
         if (help()) setHelp(false);
         else if (picker()) setPicker(false);
-        else if (route().screen === "pod") go({ screen: "pods" });
+        else if (route().screen === "pod") go({ cluster: route().cluster, screen: "pods" });
         return;
       }
       if (typing) return;
@@ -205,10 +265,11 @@ export default function App() {
         void refresh();
         return;
       }
-      if (event.key === "1") go({ screen: "overview" });
-      if (event.key === "2") go({ screen: "workloads" });
-      if (event.key === "3") go({ screen: "pods" });
-      if (event.key === "5") go({ screen: "metrics" });
+      const cluster = clusterOf(route(), context());
+      if (event.key === "1") go({ cluster, screen: "overview" });
+      if (event.key === "2") go({ cluster, screen: "workloads" });
+      if (event.key === "3") go({ cluster, screen: "pods" });
+      if (event.key === "5") go({ cluster, screen: "metrics" });
       const rows = route().screen === "workloads" ? visibleWorkloads() : visiblePods();
       if (event.key === "j" || event.key === "ArrowDown") {
         event.preventDefault();
@@ -220,7 +281,7 @@ export default function App() {
       }
       if (event.key === "Enter" && route().screen === "pods") {
         const pod = visiblePods()[cursor()];
-        if (pod) go({ screen: "pod", namespace: pod.namespace, name: pod.name });
+        if (pod) go({ cluster: route().cluster, screen: "pod", namespace: pod.namespace, name: pod.name });
       }
     };
     window.addEventListener("keydown", onKey);
@@ -249,16 +310,15 @@ export default function App() {
 
       <div class="shell">
         <nav class="side">
-          <For each={SCREENS}>
-            {(item) => (
-              <button
-                type="button"
-                class={`nav-item ${route().screen === item.id || (item.id === "pods" && route().screen === "pod") ? "active" : ""}`}
-                onClick={() => go({ screen: item.id } as Route)}
-              >
-                <span>{item.label}</span>
-                <kbd>{item.key}</kbd>
-              </button>
+          <For each={clusterRows()} fallback={<div class="empty">waiting for clusters</div>}>
+            {(cluster) => (
+              <ClusterGroup
+                cluster={cluster}
+                expanded={isExpanded(cluster.name)}
+                route={route()}
+                onToggle={() => toggleCluster(cluster.name)}
+                onOpen={(screen) => openScreen(cluster.name, screen)}
+              />
             )}
           </For>
         </nav>
@@ -272,6 +332,9 @@ export default function App() {
           </Show>
           <Show when={error()}>
             <div class="banner down">{error()}</div>
+          </Show>
+          <Show when={clusters()?.source === "fallback"}>
+            <div class="banner fallback">Live /api/clusters is not ready. The sidebar uses the live context list.</div>
           </Show>
 
           <Show when={route().screen === "overview"}>
@@ -290,7 +353,7 @@ export default function App() {
             <PodTable
               rows={visiblePods()}
               cursor={cursor()}
-              onOpen={(pod) => go({ screen: "pod", namespace: pod.namespace, name: pod.name })}
+              onOpen={(pod) => go({ cluster: route().cluster, screen: "pod", namespace: pod.namespace, name: pod.name })}
             />
           </Show>
           <Show when={route().screen === "pod"}>
@@ -349,6 +412,44 @@ export default function App() {
             <p>n namespace · / filter · r refresh · ? close</p>
           </div>
         </div>
+      </Show>
+    </div>
+  );
+}
+
+function ClusterGroup(props: {
+  cluster: ClusterRow;
+  expanded: boolean;
+  route: Route;
+  onToggle: () => void;
+  onOpen: (screen: Exclude<Route["screen"], "pod">) => void;
+}) {
+  const active = (screen: Exclude<Route["screen"], "pod">) =>
+    props.route.cluster === props.cluster.name && (props.route.screen === screen || (screen === "pods" && props.route.screen === "pod"));
+  return (
+    <div class="cluster-group">
+      <button
+        type="button"
+        class={`cluster-name ${props.cluster.reachable ? "" : "dead"}`}
+        title={props.cluster.error || props.cluster.name}
+        onClick={() => props.onToggle()}
+      >
+        <span>{props.cluster.name}</span>
+        <span>{props.expanded ? "▾" : "▸"}</span>
+      </button>
+      <Show when={props.expanded}>
+        <For each={SCREENS}>
+          {(item) => (
+            <button
+              type="button"
+              class={`nav-item child ${active(item.id) ? "active" : ""}`}
+              onClick={() => props.onOpen(item.id)}
+            >
+              <span>{item.label}</span>
+              <kbd>{item.key}</kbd>
+            </button>
+          )}
+        </For>
       </Show>
     </div>
   );

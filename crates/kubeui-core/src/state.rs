@@ -21,6 +21,12 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// How long to wait before re-checking a cluster that has no Metrics Server.
 pub const METRICS_API_RETRY: Duration = Duration::from_secs(300);
 
+/// First backoff for a cluster that cannot be reached, then doubling.
+pub const DOWN_BACKOFF_MIN: Duration = Duration::from_secs(5);
+
+/// Cap on the down-cluster backoff.
+pub const DOWN_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
 /// Snapshot plus the data the other endpoints reuse, so `/api/pods` and
 /// `/api/metrics` do not re-list on every request.
 #[derive(Debug, Clone)]
@@ -41,6 +47,11 @@ pub struct ClusterState {
     /// When to probe `metrics.k8s.io` again. Absent means "not installed, do not
     /// retry until this instant"; `None` inside means "check on the next pass".
     metrics_api_retry_at: Arc<RwLock<Option<Option<tokio::time::Instant>>>>,
+    /// Backoff for a cluster that is down, so one dead context does not log a
+    /// connection error every few seconds. `None` means "healthy, poll normally".
+    down_until: Arc<RwLock<Option<tokio::time::Instant>>>,
+    /// Consecutive failed passes, used to grow the backoff.
+    failures: Arc<RwLock<u32>>,
 }
 
 impl ClusterState {
@@ -52,7 +63,33 @@ impl ClusterState {
             events,
             cluster_version: Arc::new(RwLock::new(None)),
             metrics_api_retry_at: Arc::new(RwLock::new(None)),
+            down_until: Arc::new(RwLock::new(None)),
+            failures: Arc::new(RwLock::new(0)),
         }
+    }
+
+    /// Is this cluster in a backoff window after a failed pass?
+    pub async fn is_backing_off(&self) -> bool {
+        let guard = self.down_until.read().await;
+        guard.is_some_and(|at| tokio::time::Instant::now() < at)
+    }
+
+    /// Record a failed pass and back off. Repeated failures wait longer, up to a
+    /// cap, so a cluster that is switched off costs almost nothing.
+    async fn note_failure(&self) {
+        let mut failures = self.failures.write().await;
+        *failures = failures.saturating_add(1);
+        let delay = DOWN_BACKOFF_MIN
+            .checked_mul(1u32 << (*failures).min(5).saturating_sub(1))
+            .unwrap_or(DOWN_BACKOFF_MAX)
+            .min(DOWN_BACKOFF_MAX);
+        let mut guard = self.down_until.write().await;
+        *guard = Some(tokio::time::Instant::now() + delay);
+    }
+
+    async fn note_success(&self) {
+        *self.failures.write().await = 0;
+        *self.down_until.write().await = None;
     }
 
     /// Should this pass ask `metrics.k8s.io`? True until it answers once, then
@@ -88,6 +125,11 @@ impl ClusterState {
         &self.cluster
     }
 
+    /// The kubeconfig context this state polls.
+    pub fn context(&self) -> &str {
+        self.cluster.context()
+    }
+
     /// Latest snapshot, or `None` before the first pass finishes.
     pub async fn snapshot(&self) -> Option<Snapshot> {
         self.snapshot.read().await.clone()
@@ -98,8 +140,20 @@ impl ClusterState {
     }
 
     /// Run one collection pass and publish the result.
+    ///
+    /// A failed pass backs off instead of retrying immediately, so a dead cluster
+    /// costs one connection attempt per window rather than one per tick.
     pub async fn refresh(&self) -> crate::Result<Snapshot> {
-        let snapshot = self.collect().await?;
+        let snapshot = match self.collect().await {
+            Ok(snapshot) => {
+                self.note_success().await;
+                snapshot
+            }
+            Err(e) => {
+                self.note_failure().await;
+                return Err(e);
+            }
+        };
         {
             let mut guard = self.snapshot.write().await;
             *guard = Some(snapshot.clone());

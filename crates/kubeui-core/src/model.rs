@@ -25,6 +25,30 @@ pub struct NamespaceEntry {
     pub name: String,
 }
 
+/// One row of `GET /api/clusters`: every context in the merged kubeconfig.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClusterEntry {
+    pub name: String,
+    pub reachable: bool,
+    pub healthy: bool,
+    pub nodes: usize,
+    /// `nodesReady` in the contract.
+    #[serde(rename = "nodesReady")]
+    pub nodes_ready: usize,
+    pub pods: usize,
+    /// `podsRunning` in the contract.
+    #[serde(rename = "podsRunning")]
+    pub pods_running: usize,
+    pub error: Option<String>,
+}
+
+/// `GET /api/clusters`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClusterList {
+    pub current: String,
+    pub clusters: Vec<ClusterEntry>,
+}
+
 // ---------------------------------------------------------------------------
 // Overview
 // ---------------------------------------------------------------------------
