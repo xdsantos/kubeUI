@@ -4,24 +4,29 @@ Local Kubernetes UI. One Rust process talks to the cluster. The same UI runs in 
 
 Read-only in milestone 1. No apply, delete, scale, or exec.
 
-## Run
+## Start
+
+One command builds the page if needed, starts the server, and opens the browser. The page logs in by itself. You do not copy a token.
+
+Windows:
 
 ```powershell
-cargo run -p kubeui-server
+.\start.ps1
 ```
 
-Then open the printed local address. For the desktop window, after the server is up:
+Linux and Mac:
 
-```powershell
+```sh
+chmod +x start.sh
+./start.sh
+```
+
+Optional: `KUBEUI_PORT` to change the port, `KUBEUI_NO_OPEN=1` to skip opening the browser.
+
+Desktop window, after the server is up:
+
+```sh
 cargo run --manifest-path src-tauri/Cargo.toml
-```
-
-Browser mode is the same UI. Build the web files first if `ui/dist` is missing:
-
-```powershell
-cd ui
-npm install
-npm run build
 ```
 
 ## Layout
