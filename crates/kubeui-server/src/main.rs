@@ -104,14 +104,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let app = routes::router(app_state);
 
+    let url = format!("http://127.0.0.1:{port}/");
+    let _ = std::fs::write("kubeui.port", format!("{port}\n"));
+
     println!();
-    println!("  kubeUI  http://127.0.0.1:{port}/");
-    println!("  token   {}", token.as_str());
-    println!("  api     http://127.0.0.1:{port}/api/health");
-    println!();
-    println!("  The token is per launch. Pass it as ?token=... or Authorization: Bearer ...");
+    println!("  kubeUI  {url}");
+    println!("  The page logs in by itself. No token to copy.");
     println!("  Press Ctrl+C to stop.");
     println!();
+
+    if should_open_browser() {
+        let open_url = url.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            if let Err(e) = open_browser(&open_url) {
+                eprintln!("kubeUI: could not open the browser ({e}). Open {open_url}");
+            }
+        });
+    }
 
     let serve = axum::serve(
         listener,
@@ -154,6 +164,44 @@ async fn shutdown_signal() {
     println!("\nkubeUI: shutting down");
     // Give in-flight SSE clients a moment to see the socket close.
     tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+fn should_open_browser() -> bool {
+    match std::env::var("KUBEUI_NO_OPEN") {
+        Ok(value) => {
+            let value = value.trim();
+            !(value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes"))
+        }
+        Err(_) => true,
+    }
+}
+
+fn open_browser(url: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn()?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn()?;
+        return Ok(());
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = url;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no browser opener on this system",
+        ))
+    }
 }
 
 /// `ui/dist` next to the binary, or in the workspace when run by cargo.
