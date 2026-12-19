@@ -214,6 +214,8 @@ button.active,
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-height: 0;
+  overflow: auto;
 }
 
 .nav-item {
@@ -366,6 +368,10 @@ tr.selected td {
   padding: 4px 8px;
   min-width: 180px;
   background: var(--bg-dark);
+}
+
+.toolbar .muted {
+  margin-left: auto;
 }
 
 .split {

@@ -337,17 +337,18 @@ async fn workloads(State(state): State<AppState>, Query(q): Query<ScopeQuery>) -
         Err(e) => return e.into_response(),
     };
     let cluster = cluster_state.cluster();
-    let ns = match resolve_namespace(cluster, q.namespace) {
+    let namespace = match optional_namespace(q.namespace) {
         Ok(ns) => ns,
         Err(e) => return ApiFailure::from(e).into_response(),
     };
+    let ns = namespace.as_deref();
 
     let (deployments, statefulsets, daemonsets, jobs, cronjobs) = tokio::join!(
-        cluster.deployments(Some(&ns)),
-        cluster.statefulsets(Some(&ns)),
-        cluster.daemonsets(Some(&ns)),
-        cluster.jobs(Some(&ns)),
-        cluster.cronjobs(Some(&ns)),
+        cluster.deployments(ns),
+        cluster.statefulsets(ns),
+        cluster.daemonsets(ns),
+        cluster.jobs(ns),
+        cluster.cronjobs(ns),
     );
 
     let now = chrono::Utc::now();
@@ -361,7 +362,7 @@ async fn workloads(State(state): State<AppState>, Query(q): Query<ScopeQuery>) -
         };
 
     let mut payload = Workloads {
-        namespace: ns,
+        namespace: namespace.unwrap_or_else(|| "all".to_string()),
         deployments: deployments.iter().map(|d| overview::deployment_entry(d, now)).collect(),
         statefulsets: statefulsets
             .iter()
@@ -386,12 +387,9 @@ async fn pods(State(state): State<AppState>, Query(q): Query<ScopeQuery>) -> Res
     };
     let cluster = cluster_state.cluster();
 
-    let namespace = match q.namespace {
-        Some(ns) if !ns.is_empty() && ns != "all" => match validate_namespace(&ns) {
-            Ok(()) => Some(ns),
-            Err(e) => return ApiFailure::from(e).into_response(),
-        },
-        _ => None,
+    let namespace = match optional_namespace(q.namespace) {
+        Ok(ns) => ns,
+        Err(e) => return ApiFailure::from(e).into_response(),
     };
 
     let pods = match cluster.pods(namespace.as_deref()).await {
@@ -578,12 +576,9 @@ async fn events(State(state): State<AppState>, Query(q): Query<ScopeQuery>) -> R
         Err(e) => return e.into_response(),
     };
 
-    let namespace = match q.namespace {
-        Some(ns) if !ns.is_empty() && ns != "all" => match validate_namespace(&ns) {
-            Ok(()) => Some(ns),
-            Err(e) => return ApiFailure::from(e).into_response(),
-        },
-        _ => None,
+    let namespace = match optional_namespace(q.namespace) {
+        Ok(ns) => ns,
+        Err(e) => return ApiFailure::from(e).into_response(),
     };
 
     match cluster_state.cluster().events(namespace.as_deref()).await {
@@ -768,20 +763,14 @@ async fn call_serve_file(
     }
 }
 
-fn resolve_namespace(cluster: &kubeui_core::Cluster, requested: Option<String>) -> Result<String, Error> {
+/// Missing, empty, or `all` means every namespace. A name is checked, then used.
+fn optional_namespace(requested: Option<String>) -> Result<Option<String>, Error> {
     match requested {
-        Some(ns) if !ns.is_empty() => {
+        Some(ns) if !ns.is_empty() && ns != "all" => {
             validate_namespace(&ns)?;
-            Ok(ns)
+            Ok(Some(ns))
         }
-        _ => {
-            let default = cluster.default_namespace();
-            if default.is_empty() {
-                Ok("default".to_string())
-            } else {
-                Ok(default.to_string())
-            }
-        }
+        _ => Ok(None),
     }
 }
 
@@ -794,6 +783,18 @@ fn describe_error(e: &Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_namespace_means_all() {
+        assert_eq!(optional_namespace(None).unwrap(), None);
+        assert_eq!(optional_namespace(Some(String::new())).unwrap(), None);
+        assert_eq!(optional_namespace(Some("all".into())).unwrap(), None);
+        assert_eq!(
+            optional_namespace(Some("kube-system".into())).unwrap().as_deref(),
+            Some("kube-system")
+        );
+        assert!(optional_namespace(Some("Not Valid".into())).is_err());
+    }
 
     #[test]
     fn percent_decoding() {
