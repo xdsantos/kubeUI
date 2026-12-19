@@ -29,6 +29,8 @@ pub struct SnapshotInputs<'a> {
     pub cronjobs: &'a [CronJob],
     pub events: &'a [Event],
     pub metrics: MetricsStatus,
+    /// One-line warning about a partial read, for example nodes being forbidden.
+    pub warning: Option<String>,
     pub now: DateTime<Utc>,
 }
 
@@ -52,8 +54,10 @@ pub fn overview(input: SnapshotInputs<'_>) -> Overview {
 
     let nodes_ready = nodes.iter().filter(|n| n.ready).count();
     let node_count = nodes.len();
-    let healthy = node_count > 0
-        && nodes_ready == node_count
+    // With nodes unreadable (a common AWS permission limit) there is nothing to
+    // judge readiness on, so health falls back to pod state alone. Claiming
+    // unhealthy would make a working cluster look broken.
+    let healthy = (node_count == 0 || nodes_ready == node_count)
         && pod_counts.failed == 0
         && pod_counts.not_ready == 0;
 
@@ -78,6 +82,7 @@ pub fn overview(input: SnapshotInputs<'_>) -> Overview {
         workloads: workload_counts,
         warning_events,
         metrics: input.metrics,
+        warning: input.warning,
         sampled_at: input.now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     }
 }
@@ -1025,6 +1030,7 @@ mod tests {
                 source: MetricsSource::None,
                 reason: Some("metrics.k8s.io is not installed".into()),
             },
+            warning: None,
             now: now(),
         });
         assert_eq!(ov.node_count, 1);
@@ -1037,5 +1043,85 @@ mod tests {
         assert_eq!(ov.pods.restarting, 1);
         assert!(!ov.healthy, "a pending pod means the cluster is not healthy");
         assert!(!ov.metrics.available);
+    }
+
+    #[test]
+    fn overview_without_nodes_is_healthy_and_carries_the_warning() {
+        // What a forbidden node list produces: no nodes, but namespaces, pods and
+        // workloads all read fine. The cluster must not look broken.
+        let pod = pod_from(json!({
+            "metadata": { "name": "api-1", "namespace": "default" },
+            "status": { "phase": "Running", "containerStatuses": [
+                { "name": "c", "image": "", "imageID": "", "ready": true, "restartCount": 0 } ] }
+        }));
+        let ns: Namespace =
+            serde_json::from_value(json!({ "metadata": { "name": "default" } })).unwrap();
+        let pods = vec![pod];
+        let warning = "forbidden: nodes is forbidden: User \"dev\" cannot list resource \"nodes\"";
+
+        let ov = overview(SnapshotInputs {
+            context: "ctx",
+            cluster_version: Some("v1.34.2".into()),
+            namespaces: &[ns],
+            nodes: &[],
+            pods: &pods,
+            deployments: &[],
+            statefulsets: &[],
+            daemonsets: &[],
+            jobs: &[],
+            cronjobs: &[],
+            events: &[],
+            metrics: MetricsStatus {
+                available: false,
+                source: MetricsSource::None,
+                reason: None,
+            },
+            warning: Some(warning.into()),
+            now: now(),
+        });
+
+        assert_eq!(ov.node_count, 0);
+        assert_eq!(ov.nodes_ready, 0);
+        assert!(ov.nodes.is_empty());
+        assert_eq!(ov.pods.total, 1, "pods still counted");
+        assert_eq!(ov.namespace_count, 1, "namespaces still counted");
+        assert!(
+            ov.healthy,
+            "no nodes to judge plus healthy pods is not an unhealthy cluster"
+        );
+        assert_eq!(ov.warning.as_deref(), Some(warning));
+    }
+
+    #[test]
+    fn overview_without_nodes_still_flags_bad_pods() {
+        let pod = pod_from(json!({
+            "metadata": { "name": "bad", "namespace": "default" },
+            "status": { "phase": "Pending", "containerStatuses": [
+                { "name": "c", "image": "", "imageID": "", "ready": false, "restartCount": 0,
+                  "state": { "waiting": { "reason": "ImagePullBackOff" } } } ] }
+        }));
+        let pods = vec![pod];
+        let ov = overview(SnapshotInputs {
+            context: "ctx",
+            cluster_version: None,
+            namespaces: &[],
+            nodes: &[],
+            pods: &pods,
+            deployments: &[],
+            statefulsets: &[],
+            daemonsets: &[],
+            jobs: &[],
+            cronjobs: &[],
+            events: &[],
+            metrics: MetricsStatus {
+                available: false,
+                source: MetricsSource::None,
+                reason: None,
+            },
+            warning: Some("forbidden: nodes".into()),
+            now: now(),
+        });
+        assert!(!ov.healthy, "a broken pod is still reported as unhealthy");
+        assert_eq!(ov.pods.not_ready, 1);
     }
 }

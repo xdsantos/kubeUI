@@ -56,6 +56,10 @@ function unreachableMock(context: string): boolean {
   return mockClusterCount() > 1 && context === "mock-lab";
 }
 
+function mockNodesForbidden(): boolean {
+  return process.env.KUBEUI_MOCK_NODES_FORBIDDEN === "1";
+}
+
 export function mockPayload(method: string, rawUrl: string): { status: number; body: Json; sse?: boolean; text?: string } | null {
   if (method !== "GET") return { status: 405, body: { error: "read-only mock" } };
   const url = new URL(rawUrl, "http://127.0.0.1");
@@ -78,13 +82,13 @@ export function mockPayload(method: string, rawUrl: string): { status: number; b
     const clusters = [
       {
         name: "mock-context",
-        reachable: true,
-        healthy: true,
-        nodes: 2,
-        nodesReady: 2,
+        reachable: !mockNodesForbidden(),
+        healthy: !mockNodesForbidden(),
+        nodes: mockNodesForbidden() ? 0 : 2,
+        nodesReady: mockNodesForbidden() ? 0 : 2,
         pods: 5,
         podsRunning: 4,
-        error: "",
+        error: mockNodesForbidden() ? "forbidden: cannot list nodes" : "",
       },
     ];
     if (!oneCluster) {
@@ -119,10 +123,12 @@ export function mockPayload(method: string, rawUrl: string): { status: number; b
       body: {
         mock: true,
         context,
-        nodes: [
-          { name: "mock-node-a", ready: true, cpu: "210m", memory: "1.1Gi" },
-          { name: "mock-node-b", ready: true, cpu: "180m", memory: "0.9Gi" },
-        ],
+        nodes: mockNodesForbidden()
+          ? []
+          : [
+              { name: "mock-node-a", ready: true, cpu: "210m", memory: "1.1Gi" },
+              { name: "mock-node-b", ready: true, cpu: "180m", memory: "0.9Gi" },
+            ],
         namespaceCount: namespaces.length,
         pods: {
           total: visible.length,

@@ -201,35 +201,11 @@ impl Registry {
 /// Build a status row from a state's latest snapshot.
 async fn status_of(name: &str, state: &Arc<ClusterState>) -> ClusterStatus {
     match state.snapshot().await {
-        Some(snapshot) => {
-            let ov = &snapshot.overview;
-            ClusterStatus {
-                name: name.to_string(),
-                reachable: true,
-                healthy: ov.healthy,
-                nodes: ov.node_count,
-                nodes_ready: ov.nodes_ready,
-                pods: ov.pods.total,
-                pods_running: ov.pods.running,
-                error: None,
-            }
-        }
+        Some(snapshot) => row_from_snapshot(name, &snapshot),
         None => {
             // No snapshot yet: try one pass so a first call is not empty.
             match state.refresh().await {
-                Ok(snapshot) => {
-                    let ov = &snapshot.overview;
-                    ClusterStatus {
-                        name: name.to_string(),
-                        reachable: true,
-                        healthy: ov.healthy,
-                        nodes: ov.node_count,
-                        nodes_ready: ov.nodes_ready,
-                        pods: ov.pods.total,
-                        pods_running: ov.pods.running,
-                        error: None,
-                    }
-                }
+                Ok(snapshot) => row_from_snapshot(name, &snapshot),
                 Err(e) => ClusterStatus {
                     name: name.to_string(),
                     reachable: false,
@@ -242,6 +218,25 @@ async fn status_of(name: &str, state: &Arc<ClusterState>) -> ClusterStatus {
                 },
             }
         }
+    }
+}
+
+/// One cluster row from a snapshot.
+///
+/// A snapshot that exists means the cluster answered, so `reachable` is true. The
+/// `error` field still carries a warning when the read was partial, such as nodes
+/// being forbidden: the UI can show the row and the note together.
+fn row_from_snapshot(name: &str, snapshot: &crate::state::Snapshot) -> ClusterStatus {
+    let ov = &snapshot.overview;
+    ClusterStatus {
+        name: name.to_string(),
+        reachable: true,
+        healthy: ov.healthy,
+        nodes: ov.node_count,
+        nodes_ready: ov.nodes_ready,
+        pods: ov.pods.total,
+        pods_running: ov.pods.running,
+        error: ov.warning.clone(),
     }
 }
 

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kubeui_core::Registry;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use crate::routes::AppState;
@@ -111,12 +112,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let poller = spawn_registry_poller(Arc::clone(&registry));
+    let shutdown = CancellationToken::new();
 
     let app_state = AppState {
         registry,
         token: token.clone(),
         port,
         ui_dir,
+        shutdown: shutdown.clone(),
     };
     let app = routes::router(app_state);
 
@@ -143,14 +146,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal());
+    .with_graceful_shutdown(shutdown_signal(shutdown.clone(), poller.abort_handle()));
 
-    if let Err(e) = serve.await {
-        poller.abort();
-        return Err(format!("server error: {e}").into());
+    tokio::select! {
+        result = serve => {
+            poller.abort();
+            if let Err(e) = result {
+                return Err(format!("server error: {e}").into());
+            }
+        }
+        _ = async {
+            shutdown.cancelled().await;
+            // Live browser streams used to keep graceful shutdown waiting forever.
+            // If a client stays connected, stop anyway after a short grace period.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        } => {
+            poller.abort();
+            println!("kubeUI: stopped");
+        }
     }
 
-    poller.abort();
     Ok(())
 }
 
@@ -170,7 +185,7 @@ fn spawn_registry_poller(registry: Arc<Registry>) -> tokio::task::JoinHandle<()>
 }
 
 /// Ctrl+C, and on Unix a SIGTERM, both stop the server cleanly.
-async fn shutdown_signal() {
+async fn shutdown_signal(shutdown: CancellationToken, poller: tokio::task::AbortHandle) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -193,8 +208,8 @@ async fn shutdown_signal() {
     }
 
     println!("\nkubeUI: shutting down");
-    // Give in-flight SSE clients a moment to see the socket close.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    shutdown.cancel();
+    poller.abort();
 }
 
 fn should_open_browser() -> bool {
