@@ -437,6 +437,24 @@ tr.clickable {
   border: var(--edge);
 }
 
+.picker {
+  display: flex;
+  flex-direction: column;
+  max-height: min(70vh, 520px);
+}
+
+.picker input {
+  margin: 8px;
+  padding: 4px 8px;
+  background: var(--bg-dark);
+}
+
+.picker-list {
+  overflow: auto;
+  min-height: 0;
+  flex: 1;
+}
+
 .help h2,
 .picker h2 {
   margin: 0;

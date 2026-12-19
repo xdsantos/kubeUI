@@ -66,6 +66,7 @@ export default function App() {
   const [cursor, setCursor] = createSignal(0);
   const [help, setHelp] = createSignal(false);
   const [picker, setPicker] = createSignal(false);
+  const [nsFilter, setNsFilter] = createSignal("");
   const [overview, setOverview] = createSignal<Overview | null>(null);
   const [workloads, setWorkloads] = createSignal<Workload[]>([]);
   const [pods, setPods] = createSignal<Pod[]>([]);
@@ -253,6 +254,8 @@ export default function App() {
         return;
       }
       if (event.key === "n") {
+        event.preventDefault();
+        setNsFilter("");
         setPicker(true);
         return;
       }
@@ -288,13 +291,29 @@ export default function App() {
     onCleanup(() => window.removeEventListener("keydown", onKey));
   });
 
+  const visibleNamespaces = createMemo(() => {
+    const q = nsFilter().trim().toLowerCase();
+    return namespaces().filter((item) => !q || item.name.toLowerCase().includes(q));
+  });
+
+  const openPicker = () => {
+    setNsFilter("");
+    setPicker(true);
+  };
+
   const chooseNs = (name: string) => {
     setNamespace(name);
     setNsLocked(true);
     sessionStorage.setItem("kubeui.ns", name);
     setPicker(false);
+    setNsFilter("");
     setCursor(0);
   };
+
+  createEffect(() => {
+    if (!picker()) return;
+    queueMicrotask(() => document.getElementById("ns-filter")?.focus());
+  });
 
   return (
     <div class="app">
@@ -302,7 +321,7 @@ export default function App() {
         <span class="brand">kubeUI</span>
         <span class="muted">{context() || "no context"}</span>
         <span class="grow" />
-        <button type="button" onClick={() => setPicker(true)}>
+        <button type="button" onClick={() => openPicker()}>
           ns:{namespace() || "all"}
         </button>
         <span class={mode() === "live" ? "ok" : mode() === "mock" ? "warn" : "bad"}>{mode()}</span>
@@ -389,16 +408,24 @@ export default function App() {
         <div class="overlay" onClick={() => setPicker(false)}>
           <div class="picker" onClick={(e) => e.stopPropagation()}>
             <h2>namespace</h2>
+            <input
+              id="ns-filter"
+              value={nsFilter()}
+              placeholder="filter namespaces"
+              onInput={(e) => setNsFilter(e.currentTarget.value)}
+            />
             <button type="button" class={!namespace() ? "active" : ""} onClick={() => chooseNs("")}>
               all
             </button>
-            <For each={namespaces()}>
-              {(item) => (
-                <button type="button" class={namespace() === item.name ? "active" : ""} onClick={() => chooseNs(item.name)}>
-                  {item.name}
-                </button>
-              )}
-            </For>
+            <div class="picker-list">
+              <For each={visibleNamespaces()} fallback={<div class="empty">no matching namespaces</div>}>
+                {(item) => (
+                  <button type="button" class={namespace() === item.name ? "active" : ""} onClick={() => chooseNs(item.name)}>
+                    {item.name}
+                  </button>
+                )}
+              </For>
+            </div>
           </div>
         </div>
       </Show>
