@@ -1,0 +1,20 @@
+[package]
+name = "kubeui-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Read-only Kubernetes data layer for kubeUI"
+
+[dependencies]
+chrono.workspace = true
+futures.workspace = true
+http.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
