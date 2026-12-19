@@ -9,6 +9,7 @@ const MOCK_TOKEN = "mock-ui-token";
 const namespaces = [
   { name: "mock-apps" },
   { name: "mock-system" },
+  ...Array.from({ length: 40 }, (_, i) => ({ name: `mock-ns-${String(i + 1).padStart(2, "0")}` })),
 ];
 
 const pods = [

@@ -246,6 +246,10 @@ async fn status_of(name: &str, state: &Arc<ClusterState>) -> ClusterStatus {
 }
 
 /// One readable line for the UI, without a full error dump.
+///
+/// Auth plugins can print whole blocks of text (and might print anything at all),
+/// so the message is cut at the first line break and at any `Output {` dump. The
+/// UI only needs the cause, not the plugin's transcript.
 pub fn short_error(e: &Error) -> String {
     let text = e.to_string();
     // Strip the internal prefixes so the UI shows the cause, not our layering.
@@ -253,7 +257,18 @@ pub fn short_error(e: &Error) -> String {
         .strip_prefix("cluster: ")
         .or_else(|| text.strip_prefix("kubeconfig: "))
         .unwrap_or(&text);
-    let text = text.trim();
+
+    let text = text
+        .split(['\n', '\r'])
+        .next()
+        .unwrap_or(text)
+        .split("Output {")
+        .next()
+        .unwrap_or(text)
+        .trim()
+        .trim_end_matches(':')
+        .trim();
+
     if text.len() > 240 {
         format!("{}...", &text[..240])
     } else {
@@ -352,5 +367,26 @@ mod tests {
         let text = short_error(&e);
         assert!(text.len() <= 243, "len {}", text.len());
         assert!(text.ends_with("..."));
+    }
+
+    #[test]
+    fn short_error_drops_auth_plugin_dump() {
+        // An auth plugin's raw output must not reach the UI, and must never carry
+        // anything it printed beyond the first line.
+        let e = Error::Kubeconfig(
+            "client for ctx: auth error: auth exec command 'oci' failed with status exit code: 1: \
+             Output { status: ExitStatus(1), stdout: \"ERROR: no config\\nsecond line\" }"
+                .into(),
+        );
+        let text = short_error(&e);
+        assert!(!text.contains("Output {"), "{text}");
+        assert!(!text.contains("second line"), "{text}");
+        assert!(text.contains("auth exec command"), "{text}");
+    }
+
+    #[test]
+    fn short_error_is_one_line() {
+        let e = Error::Kubeconfig("first line\nsecond line".into());
+        assert_eq!(short_error(&e), "first line");
     }
 }
